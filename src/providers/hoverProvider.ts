@@ -13,7 +13,8 @@ import {
   parseUseNamespaceMap,
 } from "../cursorTokens";
 import { inferCssClassNameAtLine } from "../cssInference";
-import { findClassUsages } from "../classUsage";
+import { styleClassAtCursor, styleLanguage } from "../styleSelectors";
+import { cssModuleSource, findClassUsages } from "../classUsage";
 import { findExtendReferences } from "../extendRefs";
 import { isCancellationError } from "../scan";
 import { inferNestedPlaceholderNameAtLine, inferPlaceholderNameFromOpenStack } from "../placeholders";
@@ -77,49 +78,54 @@ export class ScssAliasHoverProvider implements vscode.HoverProvider {
 
     // CSS class usage hover
     {
-      const directClass = getCssClassUnderCursor(document, position);
-      const amp = getAmpSegmentUnderCursor(document, position);
-      const inferred = amp ? inferCssClassNameAtLine(lines, position.line, variables) : null;
-      const className = directClass?.className ?? inferred;
+      const style = styleClassAtCursor(text, styleLanguage(document.languageId, docFsPath), position.line, position.character);
+      let className = style?.className ?? null;
+      if (style?.indentedSass && !document.lineAt(position.line).text.includes("@extend")) {
+        const direct = getCssClassUnderCursor(document, position);
+        const amp = getAmpSegmentUnderCursor(document, position);
+        className = direct?.className ?? (amp ? inferCssClassNameAtLine(lines, position.line, variables) : null);
+      }
 
       if (className) {
         if (!isHoverWorkspaceScanEnabled(document.uri)) return null;
         if (token.isCancellationRequested) return null;
-        const lineText = document.lineAt(position.line).text;
-        if (!lineText.includes("@extend")) {
-          const refs = await findClassUsages(className, { forUri: document.uri, token, timeoutMs: SEARCH_TIMEOUT_MS }).catch((error) => {
-            if (isCancellationError(error)) return [];
-            return [];
-          });
-          const md = new vscode.MarkdownString();
-          md.isTrusted = true;
-          md.appendMarkdown(`**.${className}**\n\n`);
-          md.appendMarkdown(`class usages in workspace: **${refs.length}**\n\n`);
+        const refs = await findClassUsages(className, {
+          forUri: document.uri,
+          moduleUri: cssModuleSource(document.uri),
+          token,
+          timeoutMs: SEARCH_TIMEOUT_MS,
+        }).catch((error) => {
+          if (isCancellationError(error)) return [];
+          return [];
+        });
+        const md = new vscode.MarkdownString();
+        md.isTrusted = true;
+        md.appendMarkdown(`**.${className}**\n\n`);
+        md.appendMarkdown(`class usages in workspace: **${refs.length}**\n\n`);
 
-          const showAllArgs = [document.uri.toString(), className];
-          const showAllUri = vscode.Uri.parse(
-            `command:${SHOW_CLASS_USAGES_CMD}?${encodeURIComponent(JSON.stringify(showAllArgs))}`
-          );
-          md.appendMarkdown(`[Show all usages](${showAllUri.toString()})\n\n`);
+        const showAllArgs = [document.uri.toString(), className];
+        const showAllUri = vscode.Uri.parse(
+          `command:${SHOW_CLASS_USAGES_CMD}?${encodeURIComponent(JSON.stringify(showAllArgs))}`
+        );
+        md.appendMarkdown(`[Show all usages](${showAllUri.toString()})\n\n`);
 
-          const top = refs.slice(0, 8);
-          if (top.length > 0) {
-            md.appendMarkdown(`**Top matches**\n\n`);
-            for (const r of top) {
-              const openArgs = [r.uri.toString(), r.pos.line, r.pos.character];
-              const openUri = vscode.Uri.parse(
-                `command:${OPEN_LOCATION_CMD}?${encodeURIComponent(JSON.stringify(openArgs))}`
-              );
-              const hint = r.hint ? `\`${r.hint}\` — ` : "";
-              md.appendMarkdown(
-                `- ${hint}[${formatFileLocation(r.uri, r.pos.line)}](${openUri.toString()})\n`
-              );
-            }
-            if (refs.length > top.length) md.appendMarkdown(`\n… and ${refs.length - top.length} more\n`);
+        const top = refs.slice(0, 8);
+        if (top.length > 0) {
+          md.appendMarkdown(`**Top matches**\n\n`);
+          for (const r of top) {
+            const openArgs = [r.uri.toString(), r.pos.line, r.pos.character];
+            const openUri = vscode.Uri.parse(
+              `command:${OPEN_LOCATION_CMD}?${encodeURIComponent(JSON.stringify(openArgs))}`
+            );
+            const hint = r.hint ? `\`${r.hint}\` — ` : "";
+            md.appendMarkdown(
+              `- ${hint}[${formatFileLocation(r.uri, r.pos.line)}](${openUri.toString()})\n`
+            );
           }
-
-          return new vscode.Hover(md);
+          if (refs.length > top.length) md.appendMarkdown(`\n… and ${refs.length - top.length} more\n`);
         }
+
+        return new vscode.Hover(md);
       }
     }
 

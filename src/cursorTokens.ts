@@ -194,8 +194,8 @@ export function getClassNameUnderCursor(line: string, character: number): string
   }
 
   const staticPatterns = [
-    /(^|[\s<{])(?:class|className)\s*=\s*(["'])([^"']*)\2/g,          // class="foo"
-    /(^|[\s<{])(?:class|className)\s*=\s*\{\s*(["'])([^"']*)\2\s*\}/g, // class={"foo"} (Svelte)
+    /((?:^|[\s<{])(?:class|className)\s*=\s*)(["'])([^"']*)\2/g,
+    /((?:^|[\s<{])(?:class|className)\s*=\s*\{\s*)(["'])([^"']*)\2\s*\}/g,
   ];
 
   for (const pattern of staticPatterns) {
@@ -203,19 +203,19 @@ export function getClassNameUnderCursor(line: string, character: number): string
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(line))) {
       const classValue = match[3];
-      const valueStart = match.index + match[0].indexOf(classValue);
+      const valueStart = match.index + match[1].length + 1;
       const className = classFromSpaceSeparatedValue(classValue, valueStart, character);
       if (className) return className;
     }
   }
 
-  const svelteDirective = /(^|[\s<{])class:([A-Za-z0-9_-]+)/g;
+  const svelteDirective = /((?:^|[\s<{])class:)([A-Za-z0-9_-]+)/g;
   let directiveMatch: RegExpExecArray | null;
   while ((directiveMatch = svelteDirective.exec(line))) {
     const classValue = directiveMatch[2];
-    const classStart = directiveMatch.index + directiveMatch[0].indexOf(classValue);
+    const classStart = directiveMatch.index + directiveMatch[1].length;
     const classEnd = classStart + classValue.length;
-    if (character >= classStart && character <= classEnd) return classValue;
+    if (character >= classStart && character < classEnd) return classValue;
   }
 
   return null;
@@ -229,7 +229,7 @@ function classFromSpaceSeparatedValue(value: string, valueStart: number, charact
     if (!className) continue;
     const classStart = valueStart + tokenMatch.index;
     const classEnd = classStart + className.length;
-    if (character >= classStart && character <= classEnd) return className;
+    if (character >= classStart && character < classEnd) return className;
   }
   return null;
 }

@@ -1,12 +1,82 @@
 import * as path from "path";
 import * as vscode from "vscode";
-import { USE_FORWARD_IMPORT_RE } from "../constants";
 import { getAliases, isDebugLoggingEnabled } from "../settings";
 import { getDocFsPath } from "../docPath";
-import { ensureNoExt, resolveSassPathCached } from "../sassResolve";
+import { resolveSassPathCached } from "../sassResolve";
 import { resolveAliasToAbsolute } from "../aliasResolve";
 import { debug as dbg } from "../output";
-import { firstNonCommentIdx } from "../textScan";
+import { styleLanguage, styleRegions } from "../styleSelectors";
+
+type ImportReference = { importPath: string; start: number; end: number };
+
+function quotedEnd(text: string, start: number): number {
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === "\\") i++;
+    else if (text[i] === text[start]) return i;
+  }
+  return text.length;
+}
+
+function lineEnd(text: string, start: number): number {
+  const end = text.indexOf("\n", start);
+  return end < 0 ? text.length : end;
+}
+
+function indentedCommentEnd(text: string, start: number, block: boolean): number {
+  const lineStart = start === 0 ? 0 : text.lastIndexOf("\n", start - 1) + 1;
+  const indent = /^[ \t]*/.exec(text.slice(lineStart, start))![0].length;
+  for (let pos = start; pos < text.length;) {
+    const end = lineEnd(text, pos);
+    const line = text.slice(pos, end);
+    if (pos !== start && line.trim() && /^[ \t]*/.exec(line)![0].length <= indent) return pos;
+    const close = block ? line.indexOf("*/") : -1;
+    if (close >= 0) return pos + close + 2;
+    pos = end + 1;
+  }
+  return text.length;
+}
+
+function collectImports(text: string, language: string, token: vscode.CancellationToken): ImportReference[] {
+  const matches: ImportReference[] = [];
+  const directive = /@(?:use|forward|import)\s+(['"])/y;
+  for (let i = 0; i < text.length && !token.isCancellationRequested;) {
+    const char = text[i];
+    if (char === "\\") {
+      i += 2;
+      continue;
+    }
+    const block = char === "/" && text[i + 1] === "*";
+    const silent = language !== "css" && char === "/" && text[i + 1] === "/";
+    if (block || silent) {
+      if (language === "sass") {
+        i = indentedCommentEnd(text, i, block);
+      } else if (block) {
+        const close = text.indexOf("*/", i + 2);
+        i = close < 0 ? text.length : close + 2;
+      } else {
+        i = lineEnd(text, i) + 1;
+      }
+    } else if (char === "'" || char === '"') {
+      i = quotedEnd(text, i) + 1;
+    } else if (char === "@") {
+      directive.lastIndex = i;
+      if (!directive.test(text)) {
+        i++;
+        continue;
+      }
+      const start = directive.lastIndex;
+      const end = quotedEnd(text, start - 1);
+      const importPath = text.slice(start, end);
+      if (end < text.length && importPath && !importPath.startsWith("sass:")) {
+        matches.push({ importPath, start, end });
+      }
+      i = end + 1;
+    } else {
+      i++;
+    }
+  }
+  return matches;
+}
 
 export class ScssAliasDocumentLinkProvider implements vscode.DocumentLinkProvider {
   constructor(private out: vscode.OutputChannel) {}
@@ -81,33 +151,13 @@ export class ScssAliasDocumentLinkProvider implements vscode.DocumentLinkProvide
 
     const aliases = getAliases(document.uri);
     const text = document.getText();
-    const matches: Array<{ importPath: string; start: number; end: number; lineNo: number }> = [];
-
-    USE_FORWARD_IMPORT_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = USE_FORWARD_IMPORT_RE.exec(text))) {
+    const matches: ImportReference[] = [];
+    for (const region of styleRegions(text, styleLanguage(document.languageId, docFsPath))) {
       if (token.isCancellationRequested) break;
-      const full = m[0];
-      const importPath = m[3];
-      if (!importPath) continue;
-      if (importPath.startsWith("sass:")) continue;
-
-      const lineStart = text.lastIndexOf("\n", m.index) + 1;
-      const lineEnd = text.indexOf("\n", m.index);
-      const lineText = text.slice(lineStart, lineEnd >= 0 ? lineEnd : text.length);
-      const matchStartOnLine = m.index - lineStart;
-      if (matchStartOnLine >= firstNonCommentIdx(lineText)) continue;
-
-      const q = m[2];
-      const qRel1 = full.indexOf(q);
-      const qRel2 = full.lastIndexOf(q);
-      const startOff = qRel1 >= 0 ? m.index + qRel1 + 1 : m.index + full.indexOf(importPath);
-      const endOff =
-        qRel2 >= 0 ? m.index + qRel2 : m.index + full.indexOf(importPath) + importPath.length;
-      if (startOff < 0 || endOff <= startOff) continue;
-
-      const pos = document.positionAt(startOff);
-      matches.push({ importPath, start: startOff, end: endOff, lineNo: pos.line });
+      const offset = document.offsetAt(new vscode.Position(region.line, region.column));
+      for (const match of collectImports(region.text, region.language, token)) {
+        matches.push({ ...match, start: offset + match.start, end: offset + match.end });
+      }
     }
 
     const seen = new Set<string>();
@@ -118,8 +168,7 @@ export class ScssAliasDocumentLinkProvider implements vscode.DocumentLinkProvide
       if (token.isCancellationRequested) return null;
       const abs = resolveAliasToAbsolute(it.importPath, docFsPath, aliases, document.uri);
       if (!abs) return null;
-      const absNoExt = ensureNoExt(abs);
-      const resolved = await resolveSassPathCached(absNoExt);
+      const resolved = await resolveSassPathCached(abs);
       if (!resolved) return null;
       return { ...it, resolved };
     });

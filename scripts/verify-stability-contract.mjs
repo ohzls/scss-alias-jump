@@ -205,9 +205,14 @@ async function verifyDocumentLinkBasenameTarget() {
     const doc = {
       uri: { fsPath: docPath, scheme: 'file', toString: () => `file://${docPath}` },
       fileName: docPath,
+      languageId: 'scss',
       getText: () => line,
       positionAt(offset) {
         return new Position(0, offset);
+      },
+      offsetAt(position) {
+        if (position.line !== 0) throw new Error('Expected the single-line fixture');
+        return position.character;
       },
     };
     const provider = new ScssAliasDocumentLinkProvider({ appendLine: () => undefined });

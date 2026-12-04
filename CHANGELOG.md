@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-04
+
+### Fixed
+- Return promptly outside Sass import paths and resolve each same-line import from its own source range.
+- Keep explicit Sass/CSS extensions and resolve aliases against the configured workspace folder.
+- Resolve nested and interpolated classes at their source positions, including single-line rules and Vue/Svelte styles.
+- Keep CSS Module navigation tied to the imported stylesheet and its direct bindings.
+- Use exact Vue/Svelte class ranges and skip Sass imports inside comments.
+
 ## [0.3.6] - 2026-06-29
 
 ### Fixed

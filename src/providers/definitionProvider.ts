@@ -1,8 +1,8 @@
 import * as vscode from "vscode";
-import { EXTEND_PLACEHOLDER_RE, SEARCH_TIMEOUT_MS, USE_FORWARD_IMPORT_RE } from "../constants";
+import { EXTEND_PLACEHOLDER_RE, SEARCH_TIMEOUT_MS } from "../constants";
 import { getAliases, isDebugLoggingEnabled } from "../settings";
 import { getDocFsPath } from "../docPath";
-import { ensureNoExt, resolveSassPathCached } from "../sassResolve";
+import { resolveSassPathCached } from "../sassResolve";
 import { resolveAliasToAbsolute } from "../aliasResolve";
 import {
   getImportPathUnderCursorOnLine,
@@ -16,9 +16,10 @@ import {
 import { findPlaceholderDefinitions } from "../placeholders";
 import { findVariableDefinitionInModule, resolveSassModuleFromUse } from "../sassModule";
 import { debug as dbg } from "../output";
-import { findClassDefinitionInDocument, findClassDefinitionInWorkspace, findClassUsages } from "../classUsage";
+import { cssModuleSource, findClassDefinitionInDocument, findClassDefinitionInWorkspace, findClassUsages } from "../classUsage";
 import { parseScssVariables } from "../scssVariables";
-import { inferCssClassNameAtLine, buildOpenSelectorStack } from "../cssInference";
+import { inferCssClassNameAtLine } from "../cssInference";
+import { styleClassAtCursor, styleLanguage } from "../styleSelectors";
 import { splitLines } from "../strings";
 import { findCssModuleImport, findCssModuleImportVars, resolveCssModulePath } from "../cssModules";
 import { isCancellationError } from "../scan";
@@ -131,26 +132,6 @@ export class ScssAliasDefinitionProvider implements vscode.DefinitionProvider {
                 return location;
               }
 
-              // If not found in the same file, search workspace
-              const locations = await findClassDefinitionInWorkspace(cssModuleRef.className, {
-                forUri: document.uri,
-                token,
-                timeoutMs: SEARCH_TIMEOUT_MS,
-              }).catch((error) => {
-                if (isCancellationError(error)) return [];
-                throw error;
-              });
-              if (locations.length > 0) {
-                if (debug) {
-                  dbg(
-                    this.out,
-                    `[hit] Found .${cssModuleRef.className} in workspace (${locations.length} locations)`,
-                    document.uri
-                  );
-                }
-                return locations.length === 1 ? locations[0] : locations;
-              }
-
               if (debug) {
                 dbg(
                   this.out,
@@ -158,80 +139,38 @@ export class ScssAliasDefinitionProvider implements vscode.DefinitionProvider {
                   document.uri
                 );
               }
+              return null;
             }
           }
         }
       }
     }
 
-    // 0b) SCSS class/amp selector → Find usages in React/Vue/Svelte (reverse jump)
-    if (document.languageId === "scss" || document.languageId === "sass" || document.languageId === "css") {
-      const ampSegment = getAmpSegmentUnderCursor(document, position);
-      const classResult = getCssClassUnderCursor(document, position);
-      
-      // Only proceed if user clicked on .class or &amp selector
-      if (ampSegment || classResult) {
-        // Parse SCSS variables for interpolation support
-        const text = document.getText();
-        const variables = parseScssVariables(text);
-        const lines = splitLines(text);
-        
-        if (debug) {
-          const varList = Array.from(variables.entries()).map(([k, v]) => `$${k}="${v}"`).join(', ');
-          dbg(
-            this.out,
-            `[scss-vars] Parsed ${variables.size} variables: ${varList}`,
-            document.uri
-          );
-          
-          // Log stack for debugging
-          const stack = buildOpenSelectorStack(lines, position.line, variables);
-          const stackInfo = stack.map(s => `[L${s.line + 1}:D${s.depth}]"${s.text}"`).join(' → ');
-          dbg(
-            this.out,
-            `[scss-stack] Stack at line ${position.line + 1}: ${stackInfo}`,
-            document.uri
-          );
-        }
-        
-        // Infer full class name (handles .class, &Menu, #{$aux} { &Menu, etc.)
-        const inferredClassName = inferCssClassNameAtLine(lines, position.line, variables);
-        
-        if (inferredClassName) {
-          if (debug) {
-            dbg(
-              this.out,
-              `[scss-reverse] Clicked on ${ampSegment ? '&' + ampSegment : '.' + (classResult?.className || '')}, inferred: ${inferredClassName}`,
-              document.uri
-            );
-          }
-
-          // Find usages in template files and CSS Modules
-          const usages = await findClassUsages(inferredClassName, {
-              forUri: document.uri,
-              token,
-              timeoutMs: SEARCH_TIMEOUT_MS,
-            }).catch((error) => {
-              if (isCancellationError(error)) return [];
-              throw error;
-            });
-          if (usages.length > 0) {
-            if (debug) {
-              dbg(
-                this.out,
-                `[hit] Found ${usages.length} usages of ${inferredClassName}`,
-                document.uri
-              );
-            }
-            // Convert to locations
-            const locations = usages.map(u => new vscode.Location(u.uri, u.pos));
-            return locations.length === 1 ? locations[0] : locations;
-          }
-
-          if (debug) dbg(this.out, `[miss] No usages found for ${inferredClassName}`, document.uri);
-          // Continue to other handlers (like @use/@import)
-        }
+    // 0b) A selector's own span determines the reverse lookup.
+    const style = styleClassAtCursor(
+      document.getText(), styleLanguage(document.languageId, docFsPath), position.line, position.character
+    );
+    let inferredClassName = style?.className ?? null;
+    if (style?.indentedSass && (getAmpSegmentUnderCursor(document, position) || getCssClassUnderCursor(document, position))) {
+      const text = document.getText();
+      inferredClassName = inferCssClassNameAtLine(splitLines(text), position.line, parseScssVariables(text));
+    }
+    if (inferredClassName) {
+      const usages = await findClassUsages(inferredClassName, {
+        forUri: document.uri,
+        moduleUri: cssModuleSource(document.uri),
+        token,
+        timeoutMs: SEARCH_TIMEOUT_MS,
+      }).catch((error) => {
+        if (isCancellationError(error)) return [];
+        throw error;
+      });
+      if (usages.length > 0) {
+        if (debug) dbg(this.out, "[hit] Found " + usages.length + " usages of ." + inferredClassName, document.uri);
+        const locations = usages.map((usage) => new vscode.Location(usage.uri, usage.pos));
+        return locations.length === 1 ? locations[0] : locations;
       }
+      if (debug) dbg(this.out, "[miss] No usages found for ." + inferredClassName, document.uri);
     }
 
     // 0c) Template class attribute jump (Vue/Svelte)
@@ -324,68 +263,56 @@ export class ScssAliasDefinitionProvider implements vscode.DefinitionProvider {
     }
 
     // 2) @use/@forward/@import path jump
-    USE_FORWARD_IMPORT_RE.lastIndex = 0;
-    let match: RegExpExecArray | null;
+    if (token.isCancellationRequested) return null;
+    const span = getImportPathUnderCursorOnLine(line, position.character);
+    if (!span) return null;
+    const { importPath, startIdx, endIdx } = span;
 
-    while ((match = USE_FORWARD_IMPORT_RE.exec(line))) {
-      if (token.isCancellationRequested) return null;
-      const importPath = match[3];
-      const span = getImportPathUnderCursorOnLine(line, position.character);
-      if (!span) continue;
-      const startIdx = span.startIdx;
-      const endIdx = span.endIdx;
-
-      if (position.character >= startIdx && position.character <= endIdx) {
-        if (debug) {
-          dbg(
-            this.out,
-            `[use] from=${docFsPath} uri=${document.uri.scheme} line=${position.line + 1} char=${position.character} path="${importPath}" (range: ${startIdx}-${endIdx})`,
-            document.uri
-          );
-        }
-
-        const aliases = getAliases(document.uri);
-        const abs = resolveAliasToAbsolute(importPath, docFsPath, aliases, document.uri);
-        if (!abs) {
-          if (debug) dbg(this.out, `[miss] @use "${importPath}" (no alias/relative match)`, document.uri);
-          return null;
-        }
-
-        const absNoExt = ensureNoExt(abs);
-        const resolved = await resolveSassPathCached(absNoExt);
-        if (!resolved) {
-          if (debug) {
-            dbg(
-              this.out,
-              `[miss] @use "${importPath}" -> ${absNoExt} (no candidate file found)`,
-              document.uri
-            );
-          }
-          return null;
-        }
-
-        const uri = vscode.Uri.file(resolved);
-        if (debug) dbg(this.out, `[hit] @use "${importPath}" -> ${resolved}`, document.uri);
-
-        const defLink: vscode.DefinitionLink = {
-          targetUri: uri,
-          targetRange: new vscode.Range(0, 0, 0, 0),
-          targetSelectionRange: new vscode.Range(0, 0, 0, 0),
-          originSelectionRange: new vscode.Range(position.line, startIdx, position.line, endIdx),
-        };
-
-        if (debug) {
-          dbg(
-            this.out,
-            `[ret] @use -> DefinitionLink (${uri.fsPath}) with originRange: line=${position.line + 1}, chars=${startIdx}-${endIdx}`,
-            document.uri
-          );
-        }
-
-        return [defLink];
-      }
+    if (debug) {
+      dbg(
+        this.out,
+        `[use] from=${docFsPath} uri=${document.uri.scheme} line=${position.line + 1} char=${position.character} path="${importPath}" (range: ${startIdx}-${endIdx})`,
+        document.uri
+      );
     }
 
-    return null;
+    const aliases = getAliases(document.uri);
+    const abs = resolveAliasToAbsolute(importPath, docFsPath, aliases, document.uri);
+    if (!abs) {
+      if (debug) dbg(this.out, `[miss] @use "${importPath}" (no alias/relative match)`, document.uri);
+      return null;
+    }
+
+    const resolved = await resolveSassPathCached(abs);
+    if (!resolved) {
+      if (debug) {
+        dbg(
+          this.out,
+          `[miss] @use "${importPath}" -> ${abs} (no candidate file found)`,
+          document.uri
+        );
+      }
+      return null;
+    }
+
+    const uri = vscode.Uri.file(resolved);
+    if (debug) dbg(this.out, `[hit] @use "${importPath}" -> ${resolved}`, document.uri);
+
+    const defLink: vscode.DefinitionLink = {
+      targetUri: uri,
+      targetRange: new vscode.Range(0, 0, 0, 0),
+      targetSelectionRange: new vscode.Range(0, 0, 0, 0),
+      originSelectionRange: new vscode.Range(position.line, startIdx, position.line, endIdx),
+    };
+
+    if (debug) {
+      dbg(
+        this.out,
+        `[ret] @use -> DefinitionLink (${uri.fsPath}) with originRange: line=${position.line + 1}, chars=${startIdx}-${endIdx}`,
+        document.uri
+      );
+    }
+
+    return [defLink];
   }
 }

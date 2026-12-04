@@ -15,7 +15,7 @@ import {
 import { clearScssAliasJumpCaches } from "./cacheReset";
 import { getAliases } from "./settings";
 import { getDocFsPath } from "./docPath";
-import { ensureNoExt, resolveSassPathCached } from "./sassResolve";
+import { resolveSassPathCached } from "./sassResolve";
 import { resolveAliasToAbsolute } from "./aliasResolve";
 import {
   getAmpSegmentUnderCursor,
@@ -25,7 +25,7 @@ import {
 } from "./cursorTokens";
 import { findPlaceholderDefinitions } from "./placeholders";
 import { findExtendReferences } from "./extendRefs";
-import { findClassUsages } from "./classUsage";
+import { cssModuleSource, findClassUsages } from "./classUsage";
 import { info } from "./output";
 import { ScssAliasDocumentLinkProvider } from "./providers/documentLinkProvider";
 import { ScssAliasDefinitionProvider } from "./providers/definitionProvider";
@@ -176,6 +176,7 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
             (token) =>
               findClassUsages(className, {
                 forUri: fromUri,
+                moduleUri: cssModuleSource(fromUri),
                 token,
                 timeoutMs: COMMAND_SCAN_TIMEOUT_MS,
               })
@@ -269,12 +270,11 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
               info(out, `[scan-miss] @use "${importPath}" (no alias/relative match)`);
               continue;
             }
-            const absNoExt = ensureNoExt(abs);
-            const resolved = await resolveSassPathCached(absNoExt);
+            const resolved = await resolveSassPathCached(abs);
             if (!resolved) {
               info(
                 out,
-                `[scan-miss] @use "${importPath}" -> ${absNoExt} (no candidate file found)`
+                `[scan-miss] @use "${importPath}" -> ${abs} (no candidate file found)`
               );
               continue;
             }
@@ -350,12 +350,11 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
           return;
         }
 
-        const absNoExt = ensureNoExt(abs);
-        const resolved = await resolveSassPathCached(absNoExt);
+        const resolved = await resolveSassPathCached(abs);
         if (!resolved) {
           info(
             out,
-            `[miss] @use "${hit.importPath}" -> ${absNoExt} (no candidate file found)`
+            `[miss] @use "${hit.importPath}" -> ${abs} (no candidate file found)`
           );
           vscode.window.showWarningMessage(
             `SCSS Alias Jump: "${hit.importPath}"의 대상 파일을 찾지 못했어요. Output을 확인하세요.`
@@ -445,9 +444,8 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
             const abs = resolveAliasToAbsolute(hit.importPath, docFsPath, aliases, doc.uri);
             info(out, `[debug-click] resolveAliasToAbsolute -> ${abs ?? "null"}`);
             if (abs) {
-              const absNoExt = ensureNoExt(abs);
-              const resolved = await resolveSassPathCached(absNoExt);
-              info(out, `[debug-click] resolveSassPathCached("${absNoExt}") -> ${resolved ?? "null"}`);
+              const resolved = await resolveSassPathCached(abs);
+              info(out, `[debug-click] resolveSassPathCached("${abs}") -> ${resolved ?? "null"}`);
             }
           } else {
             info(out, `[debug-click] skip resolveAliasToAbsolute: docFsPath is null`);

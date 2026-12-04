@@ -85,27 +85,13 @@ export function resolveAliasToAbsolute(
       }
     }
     if (matched) {
-      let targetRoot = expandVarsWithDocWorkspace(aliases[key], uriForWorkspace, wsFsPath ?? null);
+      const targetRoot = expandVarsWithDocWorkspace(aliases[key], uriForWorkspace, wsFsPath ?? null);
       const rest =
         p === matched
           ? ""
           : p.startsWith(matched + "/")
             ? p.slice(matched.length + 1)
             : p.slice(matched.length);
-
-      if (key === "@" && wsFsPath && path.isAbsolute(targetRoot)) {
-        const folders = vscode.workspace.workspaceFolders ?? [];
-        const current = wsFsPath;
-        for (const f of folders) {
-          const fp = f.uri.fsPath;
-          if (fp === current) continue;
-          if (toFsPath(targetRoot).startsWith(toFsPath(fp) + "/")) {
-            const tail = targetRoot.slice(fp.length);
-            targetRoot = path.resolve(current, "." + tail);
-            break;
-          }
-        }
-      }
 
       return path.resolve(targetRoot, rest);
     }

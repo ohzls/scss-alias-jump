@@ -68,6 +68,8 @@ export function registerAutomaticCacheReset(
       if (event.affectsConfiguration("scssAliasJump.cacheAutoClearIntervalMs")) {
         clearScssAliasJumpCaches("cache-auto-clear-config", out);
         startInterval();
+      } else if (event.affectsConfiguration("scssAliasJump.aliases")) {
+        clearClassUsageCache();
       }
     }),
     vscode.workspace.onDidSaveTextDocument((document) => {

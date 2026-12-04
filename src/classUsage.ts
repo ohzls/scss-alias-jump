@@ -1,14 +1,16 @@
 import * as path from "path";
 import * as vscode from "vscode";
 import { readTextFile } from "./fsText";
-import { findCssModuleImportVars } from "./cssModules";
+import { findCssModuleImportVars, resolveCssModulePath } from "./cssModules";
+import { readCssModuleReferences } from "./cssModuleReferences";
+import { getAliases } from "./settings";
 import { stripComments, tokenBoundaryOk } from "./textScan";
-import { inferCssClassNameAtLine } from "./cssInference";
+import { collectCssClassSelectors } from "./cssInference";
+import { parseScssVariables } from "./scssVariables";
+import { styleLanguage, styleRegions } from "./styleSelectors";
 import { escapeRegExp, splitLines } from "./strings";
 import {
-  AMP_SELECTOR_RE,
   CACHE_TTL_MS,
-  CLASS_SELECTOR_RE,
   MAX_DEFINITION_RESULTS,
   MAX_SEARCH_RESULTS,
   SCAN_LINE_CANCELLATION_INTERVAL,
@@ -30,10 +32,12 @@ export type ClassUsage = {
 
 type ClassUsageCacheEntry = { ts: number; refs: ClassUsage[] };
 const classUsageCache = new Map<string, ClassUsageCacheEntry>();
+let usageGeneration = 0;
 
 export function clearClassUsageCache(): number {
   const size = classUsageCache.size;
   classUsageCache.clear();
+  usageGeneration++;
   return size;
 }
 
@@ -96,11 +100,54 @@ function buildCssModuleUsagePatterns(importVars: readonly string[], tokenText: s
   return patterns;
 }
 
+export function cssModuleSource(uri: vscode.Uri): vscode.Uri | undefined {
+  return /\.module\.(?:scss|sass|css)$/i.test(uri.fsPath) ? uri : undefined;
+}
+
+async function moduleUsages(
+  file: vscode.Uri, text: string, className: string, moduleUri: vscode.Uri, token: vscode.CancellationToken
+): Promise<ClassUsage[]> {
+  const { imports, references, staticOffsets } = readCssModuleReferences(text, path.extname(file.fsPath).toLowerCase(), className);
+  if (!references.length && !staticOffsets.length) return [];
+  const aliases = getAliases(file);
+  const names = new Set<string>();
+  const referenced = new Set(references.map(ref => ref.name));
+  for (const binding of imports) {
+    if (!referenced.has(binding.name)) continue;
+    throwIfCancellationRequested(token);
+    const resolved = await resolveCssModulePath(binding.path, file.fsPath, aliases, file);
+    if (resolved && path.normalize(resolved) === path.normalize(moduleUri.fsPath)) names.add(binding.name);
+  }
+
+  const offsets = staticOffsets.length ? staticOffsets : references.filter(ref => names.has(ref.name)).map(ref => ref.offset);
+  // Reuse line boundaries rather than scanning the file from its beginning
+  // again for each exact usage offset.
+  const matches: ClassUsage[] = [];
+  let line = 0;
+  let lineStart = 0;
+  let nextLine = text.indexOf("\n");
+  for (const offset of offsets) {
+    while (nextLine >= 0 && nextLine < offset) {
+      line++;
+      lineStart = nextLine + 1;
+      nextLine = text.indexOf("\n", lineStart);
+    }
+    matches.push({
+      uri: file,
+      pos: new vscode.Position(line, offset - lineStart),
+      hint: fileHintFromPath(file),
+    });
+    if (matches.length >= MAX_SEARCH_RESULTS) break;
+  }
+  return matches;
+}
+
 export async function findClassUsages(
   className: string,
-  options: WorkspaceScanOptions = {}
+  options: WorkspaceScanOptions & { moduleUri?: vscode.Uri } = {}
 ): Promise<ClassUsage[]> {
-  const key = scanCacheKey("class-usages", className, options);
+  const generation = usageGeneration;
+  const key = scanCacheKey("class-usages", JSON.stringify([className, options.moduleUri?.toString(), generation]), options);
   const cached = classUsageCache.get(key);
   const now = Date.now();
   if (cached && now - cached.ts < CACHE_TTL_MS) return cached.refs;
@@ -117,6 +164,13 @@ export async function findClassUsages(
       const text = await readTextFile(file, { token });
       if (!text) continue;
       if (!text.includes(tokenText)) continue;
+      if (options.moduleUri) {
+        const moduleRefs = await moduleUsages(file, text, tokenText, options.moduleUri, token);
+        refs.push(...moduleRefs.slice(0, MAX_SEARCH_RESULTS - refs.length));
+        if (refs.length >= MAX_SEARCH_RESULTS) break;
+        await yieldToExtensionHostIfNeeded(fileIndex + 1, token);
+        continue;
+      }
       const cssModuleImportVars = findCssModuleImportVars(text);
 
       const lines = splitLines(text);
@@ -172,7 +226,7 @@ export async function findClassUsages(
     }
 
     throwIfCancellationRequested(token);
-    classUsageCache.set(key, { ts: now, refs });
+    if (generation === usageGeneration) classUsageCache.set(key, { ts: now, refs });
     return refs;
   });
 }
@@ -239,70 +293,60 @@ export async function findClassUsagesByPrefix(
 }
 
 /**
- * Find the column position of a class/selector definition in a line
- * Returns the column of & or . character
+ * Keep direct definitions before resolved selectors in each file.
+ * Both pass through source coordinates from the actual style region.
  */
-function findSelectorPositionInLine(line: string): number | null {
-  // Find & position first
-  const ampMatch = AMP_SELECTOR_RE.exec(line);
-  if (ampMatch) {
-    return line.indexOf("&");
-  }
+function classDefinitionPositions(
+  className: string, text: string, language: string, token?: vscode.CancellationToken, includeScoped = true
+): vscode.Position[] {
+  const direct: vscode.Position[] = [];
+  const resolved: vscode.Position[] = [];
+  for (const region of styleRegions(text, language)) {
+    throwIfCancellationRequested(token);
+    if (region.componentScoped && !includeScoped) continue;
+    const lines = splitLines(region.text);
+    const position = (line: number, column: number) =>
+      new vscode.Position(region.line + line, column + (line === 0 ? region.column : 0));
 
-  // Find . position
-  const classMatch = CLASS_SELECTOR_RE.exec(line);
-  if (classMatch) {
-    return classMatch.index + 1; // +1 to skip the dot
-  }
+    if (region.language === "sass") {
+      // Indented Sass has no brace tokens. Keep the existing direct-selector lookup.
+      const pattern = new RegExp("\\.(" + escapeRegExp(className) + ")(?![\\w-])");
+      for (let i = 0; i < lines.length; i++) {
+        if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
+        const line = lines[i];
+        const match = pattern.exec(line);
+        if (match && /\s*[{,:]/.test(line.slice(match.index + match[0].length))) {
+          direct.push(position(i, match.index + 1));
+        }
+      }
+      continue;
+    }
 
-  return null;
+    const selectors = collectCssClassSelectors(lines, parseScssVariables(region.text));
+    throwIfCancellationRequested(token);
+    for (const selector of selectors) {
+      if (selector.className !== className) continue;
+      if (lines[selector.line]?.[selector.start] === ".") {
+        direct.push(position(selector.line, selector.start + 1));
+      } else {
+        resolved.push(position(selector.line, selector.start));
+      }
+    }
+  }
+  return direct.concat(resolved);
 }
 
-/**
- * Find class definition in a specific document
- * Supports nested SCSS with & operator (e.g., .chat { &-header-actions { ... } })
- */
 export async function findClassDefinitionInDocument(
   className: string,
   document: vscode.TextDocument,
   token?: vscode.CancellationToken
 ): Promise<vscode.Location | null> {
-  const text = document.getText();
-  const lines = splitLines(text);
-
-  // First pass: try direct class match
-  for (let i = 0; i < lines.length; i++) {
-    if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-    const line = lines[i] ?? "";
-    const classMatch = new RegExp(`\\.(${escapeRegExp(className)})(?![\\w-])`).exec(line);
-    if (classMatch && /\s*[{,:]/.test(line.slice(classMatch.index + classMatch[0].length))) {
-      const col = classMatch.index + 1; // +1 to skip the dot
-      return new vscode.Location(document.uri, new vscode.Position(i, col));
-    }
-  }
-
-  // Second pass: check for nested SCSS using existing cssInference logic
-  for (let i = 0; i < lines.length; i++) {
-    if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-    const inferredClassName = inferCssClassNameAtLine(lines, i);
-
-    if (inferredClassName === className) {
-      const line = lines[i] ?? "";
-      const col = findSelectorPositionInLine(line);
-
-      if (col !== null) {
-        return new vscode.Location(document.uri, new vscode.Position(i, col));
-      }
-    }
-  }
-
-  return null;
+  const first = classDefinitionPositions(
+    className, document.getText(), styleLanguage(document.languageId, document.fileName), token
+  )[0];
+  return first ? new vscode.Location(document.uri, first) : null;
 }
 
-/**
- * Find class definition in workspace SCSS/CSS files
- * Supports nested SCSS with & operator using existing cssInference logic
- */
 export async function findClassDefinitionInWorkspace(
   className: string,
   options: WorkspaceScanOptions = {}
@@ -316,51 +360,17 @@ export async function findClassDefinitionInWorkspace(
       throwIfCancellationRequested(token);
       const file = files[fileIndex];
       const text = await readTextFile(file, { token });
-      if (!text) continue;
+      if (!text || (!text.includes(className) && !text.includes("&") && !text.includes("#{"))) continue;
 
-      // Quick check to avoid processing files that don't contain relevant characters
-      if (!text.includes(className) && !text.includes("&")) continue;
-
-      const lines = splitLines(text);
-
-      // First pass: direct class match
-      for (let i = 0; i < lines.length; i++) {
-        if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-        const line = lines[i] ?? "";
-
-        const classMatch = new RegExp(`\\.(${escapeRegExp(className)})(?![\\w-])`).exec(line);
-        if (classMatch && /\s*[{,:]/.test(line.slice(classMatch.index + classMatch[0].length))) {
-          const col = classMatch.index + 1; // +1 to skip the dot
-          locations.push(new vscode.Location(file, new vscode.Position(i, col)));
-
-          if (locations.length >= MAX_DEFINITION_RESULTS) break;
-        }
+      const positions = classDefinitionPositions(className, text, styleLanguage("", file.fsPath), token, false);
+      const seen = new Set<string>();
+      for (const position of positions) {
+        const id = position.line + ":" + position.character;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        locations.push(new vscode.Location(file, position));
+        if (locations.length >= MAX_DEFINITION_RESULTS) break;
       }
-
-      // Second pass: check for nested SCSS using existing cssInference logic
-      if (locations.length < MAX_DEFINITION_RESULTS) {
-        for (let i = 0; i < lines.length; i++) {
-          if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-          const inferredClassName = inferCssClassNameAtLine(lines, i);
-
-          if (inferredClassName === className) {
-            const line = lines[i] ?? "";
-
-            // Avoid duplicates
-            const alreadyAdded = locations.some(
-              loc => loc.uri.toString() === file.toString() && loc.range.start.line === i
-            );
-            if (alreadyAdded) continue;
-
-            const col = findSelectorPositionInLine(line);
-            if (col !== null) {
-              locations.push(new vscode.Location(file, new vscode.Position(i, col)));
-              if (locations.length >= MAX_DEFINITION_RESULTS) break;
-            }
-          }
-        }
-      }
-
       if (locations.length >= MAX_DEFINITION_RESULTS) break;
       await yieldToExtensionHostIfNeeded(fileIndex + 1, token);
     }

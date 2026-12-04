@@ -4,37 +4,46 @@ import { debug as dbg } from "./output";
 
 const POSITIVE_CACHE_TTL_MS = 60_000;
 const NEGATIVE_CACHE_TTL_MS = 1_500;
+const SASS_EXTENSION_RE = /\.(scss|sass|css)$/i;
 
-async function fileExists(fsPath: string): Promise<boolean> {
+async function fileExists(fsPath: string, requiredType?: vscode.FileType): Promise<boolean> {
   try {
-    await vscode.workspace.fs.stat(vscode.Uri.file(fsPath));
-    return true;
+    const stat = await vscode.workspace.fs.stat(vscode.Uri.file(fsPath));
+    return requiredType === undefined || (stat.type & requiredType) !== 0;
   } catch {
     return false;
   }
 }
 
 export function ensureNoExt(p: string) {
-  return p.replace(/\.(scss|sass|css)$/i, "");
+  return p.replace(SASS_EXTENSION_RE, "");
 }
 
-async function resolveSassPath(basePathNoExt: string): Promise<string | null> {
-  const dir = path.dirname(basePathNoExt);
-  const name = path.basename(basePathNoExt);
+async function resolveSassPath(requestPath: string): Promise<string | null> {
+  const dir = path.dirname(requestPath);
+  const name = path.basename(requestPath);
+
+  if (SASS_EXTENSION_RE.test(requestPath)) {
+    const fileType = vscode.FileType.File;
+    if (await fileExists(requestPath, fileType)) return requestPath;
+    if (name.startsWith("_")) return null;
+    const partial = path.join(dir, "_" + name);
+    return (await fileExists(partial, fileType)) ? partial : null;
+  }
 
   const candidates: string[] = [
-    `${basePathNoExt}.scss`,
-    `${basePathNoExt}.sass`,
-    `${basePathNoExt}.css`,
+    `${requestPath}.scss`,
+    `${requestPath}.sass`,
+    `${requestPath}.css`,
     path.join(dir, `_${name}.scss`),
     path.join(dir, `_${name}.sass`),
     path.join(dir, `_${name}.css`),
-    path.join(basePathNoExt, `index.scss`),
-    path.join(basePathNoExt, `index.sass`),
-    path.join(basePathNoExt, `index.css`),
-    path.join(basePathNoExt, `_index.scss`),
-    path.join(basePathNoExt, `_index.sass`),
-    path.join(basePathNoExt, `_index.css`),
+    path.join(requestPath, `index.scss`),
+    path.join(requestPath, `index.sass`),
+    path.join(requestPath, `index.css`),
+    path.join(requestPath, `_index.scss`),
+    path.join(requestPath, `_index.sass`),
+    path.join(requestPath, `_index.css`),
   ];
 
   for (const c of candidates) {
@@ -56,8 +65,8 @@ export function clearSassResolveCache(): number {
   return size;
 }
 
-export function resolveSassPathCached(basePathNoExt: string): Promise<string | null> {
-  const key = basePathNoExt;
+export function resolveSassPathCached(requestPath: string): Promise<string | null> {
+  const key = requestPath;
   const now = Date.now();
   const hit = resolveCache.get(key);
   if (hit) {

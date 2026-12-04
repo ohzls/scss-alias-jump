@@ -90,7 +90,9 @@ Workspace scans used by hover, template class jumps, CSS Modules reverse jumps, 
 
 ### How it resolves paths
 
-Given an absolute base path (after alias/relative expansion) it tries common Sass resolution candidates. Explicit aliases win; otherwise common project conventions are resolved relative to the current document's workspace folder: `@/…` → `src/…`, and `@scss/…` → `vendor/_assets/scss/…`.
+Given an absolute base path (after alias/relative expansion) it tries common Sass resolution candidates. Explicit aliases win, including aliases that name another workspace folder. Each folder can set its own aliases in a multi-root workspace. Without a matching alias, `@/…` resolves to `src/…` and `@scss/…` resolves to `vendor/_assets/scss/…` in the current document's workspace folder.
+
+An explicit Sass or CSS extension selects that file or an underscore-prefixed partial with the same extension. When the extension is omitted, lookup tries direct files first, then partials, then directory indexes.
 
 - `path.scss` / `path.sass` / `path.css`
 - `_path.scss` / `_path.sass` / `_path.css`
@@ -244,7 +246,7 @@ GitHub Actions:
 
 ## Recent Updates
 
-### Version 0.3.5 (Latest)
+### Version 0.3.5
 
 - **CSS Module namespace fix**: Cmd/Ctrl-click now handles imported namespaces like `layout.pageInner`, `appLayout.shell`, and `wbStyles.button`, not only `styles.foo`.
 - **Alias CSS Module imports**: CSS Module imports such as `@/AppLayout.module.scss` resolve through the same alias/fallback path logic.
