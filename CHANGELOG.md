@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-07
+
 ### Fixed
 - Resolve requested Vue/Svelte template and CSS Module classes in wide and deep Sass selector lists without expanding every selector combination.
 - Find usages of all matching classes when Go to Definition or Hover is invoked on a shared nesting token.
