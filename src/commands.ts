@@ -25,7 +25,8 @@ import {
 } from "./cursorTokens";
 import { findPlaceholderDefinitions } from "./placeholders";
 import { findExtendReferences } from "./extendRefs";
-import { cssModuleSource, findClassUsages } from "./classUsage";
+import { cssModuleSource, findClassUsages, findNestedClassUsages } from "./classUsage";
+import { styleClassAtCursor, styleLanguage } from "./styleSelectors";
 import { info } from "./output";
 import { ScssAliasDocumentLinkProvider } from "./providers/documentLinkProvider";
 import { ScssAliasDefinitionProvider } from "./providers/definitionProvider";
@@ -166,25 +167,47 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
   context.subscriptions.push(
     vscode.commands.registerCommand(
       SHOW_CLASS_USAGES_CMD,
-      async (_fromUriString: string, className: string) => {
+      async (_fromUriString: string, name: string, line?: number, character?: number, version?: number) => {
         try {
           const fromUri = vscode.Uri.parse(_fromUriString);
-          info(out, `[cmd] showClassUsages: .${className}`);
+          const position = typeof line === "number" && Number.isSafeInteger(line) && line >= 0
+            && typeof character === "number" && Number.isSafeInteger(character) && character >= 0
+            ? { line, character } : undefined;
+          if ((line !== undefined || character !== undefined) && !position) return;
+          const selector = position ? name : `.${name}`;
+          info(out, `[cmd] showClassUsages: ${selector}`);
           const refs = await runCancellableCommandScan(
-            `SCSS Alias Jump: .${className} 사용처 검색`,
+            `SCSS Alias Jump: ${selector} 사용처 검색`,
             out,
-            (token) =>
-              findClassUsages(className, {
+            async (token) => {
+              if (position) {
+                const document = await vscode.workspace.openTextDocument(fromUri);
+                if (document.version !== version || token.isCancellationRequested) return [];
+                const style = styleClassAtCursor(document.getText(),
+                  styleLanguage(document.languageId, getDocFsPath(document) ?? document.fileName),
+                  position.line, position.character);
+                const nestedClass = style?.nestedClass;
+                if (!nestedClass || `&${nestedClass.suffix}` !== name) return [];
+                return findNestedClassUsages(nestedClass, {
+                  forUri: fromUri,
+                  moduleUri: cssModuleSource(fromUri),
+                  token,
+                  timeoutMs: COMMAND_SCAN_TIMEOUT_MS,
+                  selectorKey: JSON.stringify([fromUri.toString(), document.version, position.line, position.character]),
+                });
+              }
+              return findClassUsages(name, {
                 forUri: fromUri,
                 moduleUri: cssModuleSource(fromUri),
                 token,
                 timeoutMs: COMMAND_SCAN_TIMEOUT_MS,
-              })
+              });
+            }
           );
           if (refs === null) return;
           if (refs.length === 0) {
             vscode.window.showInformationMessage(
-              `SCSS Alias Jump: .${className} 사용처를 찾지 못했어요.`
+              `SCSS Alias Jump: ${selector} 사용처를 찾지 못했어요.`
             );
             return;
           }
@@ -196,7 +219,7 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
           }));
 
           const picked = await vscode.window.showQuickPick(items, {
-            placeHolder: `.${className} 사용처 (${refs.length}개)`,
+            placeHolder: `${selector} 사용처 (${refs.length}개)`,
             matchOnDescription: true,
           });
           if (!picked) return;

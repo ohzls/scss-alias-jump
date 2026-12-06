@@ -154,12 +154,99 @@ it('resolves each reverse jump from its own same-line sibling selector span', as
   assert.deepEqual(actual, [[at(usage, 'root-title')], [at(usage, 'root-icon')]]);
 });
 
+it('finds every CSS Module usage of a shared nesting token through one reverse lookup', async context => {
+  const { 'panel.module.scss': style, 'usage.tsx': usage } = await workspace(context, {
+    'panel.module.scss': '.first, .second { &-title { color: red; } }\n',
+    'usage.tsx': importStyles + 'export const pair = [styles["first-title"], styles["second-title"]];\n',
+  });
+  assert.deepEqual(await definitions(style, '&-title', 2), [at(usage, 'first-title'), at(usage, 'second-title')]);
+});
+
+it('shows and jumps to the used CSS Module class in the 65th parent without matching decoys', async context => {
+  const parents = Array.from({ length: 65 }, (_, index) => `.wide${index + 1}`).join(', ');
+  const { 'panel.module.scss': style, 'usage.tsx': usage } = await workspace(context, {
+    'panel.module.scss': `${parents} { &-title { color: red; } }\n`,
+    'other.module.scss': '.wide65-title { color: blue; }\n',
+    'usage.tsx': importStyles + 'export const pair = [styles["wide65-title"], styles["wide65-title-extra"]];\n',
+    'wrong.tsx': "import styles from './other.module.scss';\nexport const result = styles['wide65-title'];\n",
+  });
+  assert.deepEqual(await definitions(style, '&-title', 2), [at(usage, 'wide65-title')]);
+  await assertHover(style, '&-title', 2, 'wide65-title', usage, 'wide65-title');
+});
+
+it('finds the written Vue template usages of both shared global classes', async context => {
+  const { 'panel.scss': style, 'Panel.vue': usage } = await workspace(context, {
+    'panel.scss': '.left, .right { &-heading { color: red; } }\n',
+    'Panel.vue': '<template><div class="left-heading right-heading right-heading-extra"></div></template>\n',
+  });
+  assert.deepEqual(await definitions(style, '&-heading', 2), [at(usage, 'left-heading'), at(usage, 'right-heading')]);
+});
+
+it('preserves existing clsx usage lookup when the nesting token resolves to one class', async context => {
+  const { 'panel.scss': style, 'usage.tsx': usage } = await workspace(context, {
+    'panel.scss': '.single { &-heading { color: red; } }\n',
+    'usage.tsx': 'export const classes = clsx("single-heading");\n',
+  });
+  assert.deepEqual(await definitions(style, '&-heading', 2), [at(usage, 'single-heading')]);
+});
+
+it('finds a nested usage after a long static class list without rescanning the list per token', async context => {
+  const decoys = Array.from({ length: 32000 }, (_, index) => `unused${index}-heading`);
+  const { 'panel.scss': style, 'Panel.vue': view } = await workspace(context, {
+    'panel.scss': '.first, .second { &-heading { color: red; } }\n',
+    'Panel.vue': '<template><div class="' + decoys.concat('second-heading').join(' ') + '"></div></template>\n',
+  });
+  assert.deepEqual(await definitions(style, '&-heading', 2), [at(view, 'second-heading')]);
+});
+
+it('finds multiline Vue class attributes and omits HTML comments from nested usages', async context => {
+  const { 'panel.scss': style, 'Panel.vue': view } = await workspace(context, {
+    'panel.scss': '.left, .right { &-heading { color: red; } }\n',
+    'Panel.vue': [
+      '<template>',
+      '  <!-- <div class="left-heading"></div> -->',
+      '  <div class="',
+      '    right-heading',
+      '  " :class="[\'left-heading\', mode === \'right-heading\']"></div>',
+      '</template>',
+      '<script>const example = \'<div class="right-heading"></div>\';</script>',
+    ].join('\r\n'),
+  });
+  const bound = cursor(view, "['left-heading'", 2);
+  assert.deepEqual(await definitions(style, '&-heading', 2), [at(view, 'right-heading'), [view.uri.toString(), ...coordinates(bound)]]);
+});
+
 it('jumps from a Vue template class to its inline nested selector in external SCSS', async context => {
   const { 'panel.scss': style, 'Panel.vue': view } = await workspace(context, {
     'panel.scss': '.root { &-title { color: red; } }\n',
     'Panel.vue': '<template><div class="root-title"></div></template>\n',
   });
   assert.deepEqual(await definitions(view, 'root-title', 2), [at(style, '&-title')]);
+});
+
+it('jumps from a Vue class through more than 64 parent selectors without reviving a replaced parent', async context => {
+  const parents = Array.from({ length: 65 }, (_, index) => `.wide${index + 1}`).join(', ');
+  const { 'Panel.vue': view, 'panel.scss': style } = await workspace(context, {
+    'Panel.vue': '<template><div class="wide65-child wide65-child-leaf local-leaf"></div></template>\n',
+    'panel.scss': `${parents} { &-child.local { &-leaf { color: red; } } }\n`,
+  });
+
+  assert.deepEqual(await definitions(view, 'wide65-child', 2), [at(style, '&-child')]);
+  assert.deepEqual(await definitions(view, 'wide65-child-leaf', 14), []);
+  assert.deepEqual(await definitions(view, 'local-leaf', 2), [at(style, '&-leaf')]);
+});
+
+it('jumps from a CSS Module use through a deeply multiplied selector list', async context => {
+  const depth = 24;
+  const className = 'root' + '-right'.repeat(depth) + '-label';
+  const text = ['.root {', ...Array(depth).fill('&-left, &-right {'),
+    '&-label { color: red; }', ...Array(depth + 1).fill('}')].join('\n');
+  const { 'panel.module.scss': style, 'usage.tsx': usage } = await workspace(context, {
+    'panel.module.scss': text,
+    'usage.tsx': importStyles + `export const node = styles[${JSON.stringify(className)}];\n`,
+  });
+
+  assert.deepEqual(await definitions(usage, className, 2), [at(style, '&-label')]);
 });
 
 it('jumps from a CSS Module use to the suffix under an interpolated selector', async context => {
@@ -194,6 +281,31 @@ it('retains navigation and hover for an indented Sass CSS Module selector', asyn
   });
   assert.deepEqual(await definitions(usage, 'title', 2), [at(style, '.title', 1)]);
   await assertHover(style, '.title', 2, 'title', usage, 'title');
+});
+
+it('finds a bare indented Sass definition without landing on an indented comment', async context => {
+  const { 'panel.module.sass': style, 'usage.tsx': usage } = await workspace(context, {
+    'panel.module.sass': '// disabled theme\n  .title:hover\n    color: blue\n.title\n  color: red\n',
+    'usage.tsx': "import styles from './panel.module.sass';\n" + use('title'),
+  });
+  assert.deepEqual(await definitions(usage, 'title', 2), [[style.uri.toString(), 3, 1]]);
+});
+
+it('jumps to the ampersand in an imported indented Sass CSS Module', async context => {
+  const { 'panel.module.sass': style, 'usage.tsx': view } = await workspace(context, {
+    'panel.module.sass': '.panel,\r\n.card\r\n  // &-caption\r\n  @media (min-width: 1px)\r\n    &-caption\r\n      color: red\r\n',
+    'usage.tsx': "import styles from './panel.module.sass';\nexport const title = styles['card-caption'];\n",
+  });
+  assert.deepEqual(await definitions(view, 'card-caption', 2), [at(style, '    &-caption', 4)]);
+});
+
+it('resolves global nested classes from an indented Sass module and keeps local siblings private', async context => {
+  const { 'panel.module.sass': style, 'Panel.vue': view } = await workspace(context, {
+    'panel.module.sass': ':global .panel\n  &-caption\n    color: red\n.local\n  &-caption\n    color: blue\n',
+    'Panel.vue': '<template><div class="panel-caption local-caption"></div></template>\n',
+  });
+  assert.deepEqual(await definitions(view, 'panel-caption', 2), [at(style, '&-caption')]);
+  assert.deepEqual(await definitions(view, 'local-caption', 2), []);
 });
 
 it('retains the direct class definition inside a Vue style block', async context => {
@@ -271,3 +383,84 @@ for (const [componentName, source] of [
     assert.deepEqual(await definitions(view, 'shared', 2), [at(global, '.shared', 1)]);
   });
 }
+
+it('excludes another stylesheet’s local CSS Module class from an ordinary Vue class jump', async context => {
+  const { 'panel.scss': style, 'Panel.vue': view } = await workspace(context, {
+    'decoy.module.scss': '.caption {}\n',
+    'panel.scss': '.caption {}\n',
+    'Panel.vue': '<template><div class="caption"></div></template>\n',
+  });
+  assert.deepEqual(await definitions(view, 'caption', 2), [at(style, '.caption', 1)]);
+});
+
+it('resolves a CSS Module class in Vue only when its selector makes the class global', async context => {
+  const { 'panel.module.scss': style, 'Panel.vue': view } = await workspace(context, {
+    'panel.module.scss': [
+      '/* :global .local {} */',
+      '.wrapper:global(.visible) .local { color: red; }',
+      ':global .region {',
+      '  @media (min-width: 1px) { &-caption, .caption { color: blue; } }',
+      '}',
+      ':global .region :local(.forced) .released { color: green; }',
+      ':global .left { &-item { color: purple; } }',
+      '.right { &-item { color: purple; } }',
+      '.wrapper:global(.before) :local .guarded { color: yellow; }',
+    ].join('\n'),
+    'Panel.vue': '<template><div class="visible local region-caption caption forced released left-item right-item guarded"></div></template>\n',
+  });
+  const expected = {
+    visible: [at(style, '.visible', 1)],
+    local: [],
+    'region-caption': [at(style, '&-caption')],
+    caption: [at(style, '.caption', 1)],
+    forced: [],
+    released: [at(style, '.released', 1)],
+    'left-item': [at(style, '&-item')],
+    'right-item': [],
+    guarded: [],
+  };
+  for (const [name, targets] of Object.entries(expected)) {
+    const cursorText = name === 'caption' ? ' caption' : name;
+    assert.deepEqual(await definitions(view, cursorText, 2), targets, name);
+  }
+});
+
+it('keeps local CSS Modules in the same Vue file out of plain template class lookup', async context => {
+  const { 'Panel.vue': view } = await workspace(context, {
+    'Panel.vue': [
+      '<template><div class="caption exported"></div></template>',
+      '<style module>.caption { color: red; } :global(.exported) { color: green; }</style>',
+      '<style scoped>.caption { color: blue; }</style>',
+    ].join('\n'),
+  });
+  const scopedCaption = cursor(view, '<style scoped>.caption', '<style scoped>.'.length);
+  assert.deepEqual(await definitions(view, 'caption', 2), [[view.uri.toString(), ...coordinates(scopedCaption)]]);
+  assert.deepEqual(await definitions(view, 'exported', 2), [at(view, '.exported', 1)]);
+});
+
+it('finds a foreign Vue CSS Module global inside a selector function without exposing its peers', async context => {
+  const { 'Foreign.vue': style, 'Panel.vue': view } = await workspace(context, {
+    'Foreign.vue': '<style module>:is(:global(.external), .private) .private { color: red; }</style>',
+    'Panel.vue': '<template><div class="external private"></div></template>',
+  });
+  assert.deepEqual(await definitions(view, 'external', 2), [at(style, '.external', 1)]);
+  assert.deepEqual(await definitions(view, 'private', 2), []);
+});
+
+it('keeps CSS Module shorthand scope through a selector function’s list and restores outer scope', async context => {
+  const { 'scoped.module.css': style, 'Panel.vue': view } = await workspace(context, {
+    'scoped.module.css': [
+      ':is(:global .first, .second) .third { color: red; }',
+      ':global .outer :is(:local .inner, .private) .tail { color: blue; }',
+      ':host(:global(.shadow)) { color: green; }',
+      ':IS(:global(.upper)) { color: purple; }',
+    ].join('\n'),
+    'Panel.vue': '<template><div class="first second third outer inner private tail shadow upper"></div></template>',
+  });
+  for (const name of ['first', 'second', 'outer', 'tail', 'shadow', 'upper']) {
+    assert.deepEqual(await definitions(view, name, 2), [at(style, '.' + name, 1)], name);
+  }
+  for (const name of ['third', 'inner', 'private']) {
+    assert.deepEqual(await definitions(view, name, 2), [], name);
+  }
+});

@@ -1,5 +1,5 @@
 import * as path from "path";
-import { collectCssClassSelectors } from "./cssInference";
+import { cssClassSelectorAt, type NestedClassMatcher } from "./cssInference";
 import { parseScssVariables } from "./scssVariables";
 import { splitLines } from "./strings";
 
@@ -11,6 +11,7 @@ type StyleRegion = {
   line: number;
   column: number;
   componentScoped?: boolean;
+  cssModule?: boolean;
 };
 
 function extensionLanguage(fileName: string): string {
@@ -71,7 +72,8 @@ export function styleRegions(text: string, language: string): StyleRegion[] {
       language: style,
       line: before.length - 1,
       column: before[before.length - 1].length,
-      componentScoped: language === "svelte" || attributes.has("scoped") || attributes.has("module"),
+      componentScoped: language === "svelte" || attributes.has("scoped"),
+      cssModule: language === "vue" && attributes.has("module"),
     });
   }
   return regions;
@@ -79,7 +81,7 @@ export function styleRegions(text: string, language: string): StyleRegion[] {
 
 export function styleClassAtCursor(
   text: string, language: string, line: number, character: number
-): { className: string | null; indentedSass: boolean } | null {
+): { className: string | null; indentedSass: boolean; nestedClass?: NestedClassMatcher } | null {
   for (const region of styleRegions(text, language)) {
     const regionLine = line - region.line;
     if (regionLine < 0) break;
@@ -88,9 +90,8 @@ export function styleClassAtCursor(
     const currentLine = lines[regionLine];
     if (currentLine === undefined || column < 0 || column >= currentLine.length) continue;
     if (region.language === "sass") return { className: null, indentedSass: true };
-    const selectors = collectCssClassSelectors(lines, parseScssVariables(region.text));
-    const hit = selectors.find((item) => item.line === regionLine && item.start <= column && column < item.end);
-    return { className: hit?.className ?? null, indentedSass: false };
+    const hit = cssClassSelectorAt(lines, parseScssVariables(region.text), { line: regionLine, character: column });
+    return { ...hit, indentedSass: false };
   }
   return null;
 }

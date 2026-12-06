@@ -1,5 +1,7 @@
+import { classNamesInBoundExpression, classNamesInValue, type TemplateClassName } from "./cursorTokens";
+
 type Token = { value: string; offset: number; string?: true };
-type CodeSection = { text: string; offset: number; template?: true; staticClass?: true };
+type CodeSection = { text: string; offset: number; template?: true; staticClass?: true; boundClass?: true };
 type ModuleImport = { name: string; path: string };
 type ModuleReference = { name: string; className: string; offset: number };
 
@@ -296,7 +298,9 @@ function shadowedBindings(tokens: Token[], names: Set<string>): Map<string, Arra
   return shadows;
 }
 
-function referencesInSection(section: CodeSection, names: Set<string>, className: string, jsx: boolean): ModuleReference[] {
+function referencesInSection(
+  section: CodeSection, names: Set<string>, accepts: (className: string) => boolean, jsx: boolean
+): ModuleReference[] {
   const tokens = tokenize(section.text, jsx);
   const shadows = shadowedBindings(tokens, names);
   const shadowCursor = new Map<string, number>();
@@ -313,15 +317,22 @@ function referencesInSection(section: CodeSection, names: Set<string>, className
     }
     const accessor = tokens[index + 1];
     let property: Token | undefined;
+    let className: string | undefined;
     if (accessor?.value === "." || accessor?.value === "?.") {
       const next = tokens[index + 2];
-      if (next && !next.string && next.value === className) property = next;
+      if (next && !next.string && IDENTIFIER.test(next.value)) {
+        property = next;
+        className = next.value;
+      }
     }
     const bracket = accessor?.value === "?." ? index + 2 : index + 1;
-    if (tokens[bracket]?.value === "[" && tokens[bracket + 2]?.value === "]" && literal(tokens[bracket + 1]) === className) {
+    if (tokens[bracket]?.value === "[" && tokens[bracket + 2]?.value === "]") {
       property = tokens[bracket + 1];
+      className = literal(property);
     }
-    if (property) refs.push({ name: receiver, className, offset: section.offset + property.offset + Number(Boolean(property.string)) });
+    if (property && className !== undefined && accepts(className)) {
+      refs.push({ name: receiver, className, offset: section.offset + property.offset + Number(Boolean(property.string)) });
+    }
   }
   return refs;
 }
@@ -390,7 +401,8 @@ function componentSections(text: string, language: string): CodeSection[] {
         && (language !== ".svelte" || !/[{}]/.test(source))) {
         sections.push({ text: source, offset, template: true, staticClass: true });
       } else if (language === ".vue" && /^[:@]|^v-/.test(attr[1])) {
-        sections.push({ text: source, offset, template: true });
+        const boundClass = templateDepth > 0 && (attr[1] === ":class" || attr[1] === "v-bind:class");
+        sections.push({ text: source, offset, template: true, boundClass: boundClass ? true : undefined });
       }
     }
   }
@@ -398,18 +410,32 @@ function componentSections(text: string, language: string): CodeSection[] {
   return sections;
 }
 
-export function readCssModuleReferences(text: string, extension: string, className: string) {
+function* vueTemplateClasses(sections: readonly CodeSection[]): Generator<TemplateClassName> {
+  for (const section of sections) {
+    if (section.staticClass) yield* classNamesInValue(section.text, section.offset);
+    if (section.boundClass) yield* classNamesInBoundExpression(section.text, section.offset);
+  }
+}
+
+export function readCssModuleReferences(
+  text: string, extension: string, accepts: (className: string) => boolean, includeLocalVueModule = false
+) {
   const component = extension === ".vue" || extension === ".svelte";
   const sections = component ? componentSections(text, extension) : [{ text, offset: 0 }];
   const jsx = extension === ".tsx" || extension === ".jsx";
   const imports = sections.filter(section => !section.template).flatMap(section => moduleImports(tokenize(section.text, jsx)));
   const names = new Set(imports.map(item => item.name));
+  if (includeLocalVueModule && extension === ".vue") names.add("$style");
   const references = names.size === 0 ? [] : sections.flatMap(section =>
-    section.staticClass ? [] : referencesInSection(section, names, className, jsx));
+    section.staticClass ? [] : referencesInSection(section, names, accepts, jsx));
   // Components without stylesheet imports can still use literal CSS class
   // names. An explicit import makes this a binding-based lookup.
-  const staticOffsets = imports.length ? [] : sections.filter(section => section.staticClass).flatMap(section =>
-    [...section.text.matchAll(/\S+/g)].filter(match => match[0] === className)
-      .map(match => section.offset + match.index!));
-  return { imports, references, staticOffsets };
+  const staticReferences = includeLocalVueModule || imports.length ? [] :
+    sections.filter(section => section.staticClass).flatMap(section =>
+      [...section.text.matchAll(/\S+/g)].filter(match => accepts(match[0]))
+        .map(match => ({ className: match[0], offset: section.offset + match.index! })));
+  return {
+    imports, references, staticReferences,
+    vueClasses: includeLocalVueModule && extension === ".vue" ? vueTemplateClasses(sections) : undefined,
+  };
 }

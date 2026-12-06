@@ -75,6 +75,48 @@ it('keeps original line positions through a multiline selector list and enclosin
   ]);
 });
 
+it('finds indented Sass suffix definitions through a continued parent list and at-rule', () => {
+  const lines = [
+    '.card, // the selector list continues below',
+    '.panel',
+    '  @media (min-width: 1px)',
+    '    &-title',
+    '      color: red',
+    '  &-body',
+    '    &-text',
+    '      color: blue',
+  ];
+  const find = name => collectCssClassSelectors(lines, undefined, name, 'sass');
+  assert.deepEqual(find('card-title'), [token(lines, 3, '&-title', 'card-title')]);
+  assert.deepEqual(find('panel-title'), [token(lines, 3, '&-title', 'panel-title')]);
+  assert.deepEqual(find('panel-body-text'), [token(lines, 6, '&-text', 'panel-body-text')]);
+});
+
+it('scopes indented Sass suffixes by dedent and skips indentation-based comments', () => {
+  const lines = [
+    '.panel',
+    '  // a silent comment',
+    '    &-wrong',
+    '      color: red',
+    '  /* a loud comment with an optional close',
+    '    &-wrong',
+    '      color: red',
+    '  &-child',
+    '    &-wrong',
+    '      color: red',
+    '  &-final',
+    '    background: url("https://example.test/a")',
+    '.outside',
+    '  &-wrong',
+    '    color: blue',
+  ];
+  const find = name => collectCssClassSelectors(lines, undefined, name, 'sass');
+  assert.deepEqual(find('panel-final'), [token(lines, 10, '&-final', 'panel-final')]);
+  assert.deepEqual(find('outside-wrong'), [token(lines, 13, '&-wrong', 'outside-wrong')]);
+  assert.deepEqual(find('panel-wrong'), []);
+  assert.deepEqual(find('panel-child-wrong'), [token(lines, 8, '&-wrong', 'panel-child-wrong')]);
+});
+
 it('bounds nested selector alternatives without blocking subsequent ordinary siblings', () => {
   const lines = [
     '.root {',
@@ -139,4 +181,43 @@ it('keeps written classes after generated alternatives exceed the block budget',
     ...names.map(name => token(lines, 0, name)),
     token(lines, 1, '.local'),
   ]);
+});
+
+it('finds the last suffix in a deep chain of overlapping alternatives', () => {
+  const depth = 5000;
+  const lines = ['.a {', ...Array(depth).fill('&a, &aa {'), ...Array(depth + 1).fill('}')];
+  const name = 'a'.repeat(2 * depth + 1);
+  assert.deepEqual(collectCssClassSelectors(lines, undefined, name), [token(lines, depth, '&aa', name)]);
+});
+
+it('finds a later definition after an ambiguous unrelated selector fails to match', () => {
+  const depth = 800;
+  const name = 'a'.repeat(2400) + 'z';
+  const lines = ['.a {', ...Array(depth).fill('&aa, &aaaa {'), '&z {}', ...Array(depth + 1).fill('}'),
+    '.' + 'a'.repeat(2399) + ' {', '  &a {', '    &z {}', '  }', '}'];
+  assert.deepEqual(collectCssClassSelectors(lines, undefined, name), [token(lines, lines.length - 3, '&z', name)]);
+});
+
+it('uses explicit @at-root selector lists as parents with original source ranges', () => {
+  const lines = ['.outer {', '  @at-root .inner, .other, &-relative {', '    &-label {}', '  }', '}'];
+  for (const name of ['inner-label', 'other-label', 'outer-relative-label']) {
+    assert.deepEqual(collectCssClassSelectors(lines, undefined, name), [token(lines, 2, '&-label', name)]);
+    assert.ok(collectCssClassSelectors(lines).some(selector => selector.className === name));
+  }
+  assert.deepEqual(collectCssClassSelectors(lines, undefined, 'outer-label'), []);
+});
+
+it('only appends to a terminal class while keeping valid earlier classes written in the same branches', () => {
+  const lines = [
+    '.scope button, .scope #id, .scope:hover, .scope[data-x], .ancestor.real /* note */ {',
+    '  &-title { color: red; }',
+    '}',
+    '.root { &:hover { &-fake {} } &-real:hover { &-fake {} } }',
+  ];
+  for (const name of ['scope-title', 'root-fake', 'root-real-fake']) {
+    assert.deepEqual(collectCssClassSelectors(lines, undefined, name), []);
+    assert.ok(!collectCssClassSelectors(lines).some(selector => selector.className === name));
+  }
+  assert.deepEqual(collectCssClassSelectors(lines, undefined, 'real-title'), [token(lines, 1, '&-title', 'real-title')]);
+  assert.deepEqual(collectCssClassSelectors(lines, undefined, 'root-real'), [token(lines, 3, '&-real', 'root-real')]);
 });

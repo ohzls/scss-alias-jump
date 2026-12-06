@@ -3,9 +3,10 @@ import * as vscode from "vscode";
 import { readTextFile } from "./fsText";
 import { findCssModuleImportVars, resolveCssModulePath } from "./cssModules";
 import { readCssModuleReferences } from "./cssModuleReferences";
+import { templateClassNamesOnLine, type TemplateClassName } from "./cursorTokens";
 import { getAliases } from "./settings";
 import { stripComments, tokenBoundaryOk } from "./textScan";
-import { collectCssClassSelectors } from "./cssInference";
+import { collectCssClassSelectors, type NestedClassMatcher } from "./cssInference";
 import { parseScssVariables } from "./scssVariables";
 import { styleLanguage, styleRegions } from "./styleSelectors";
 import { escapeRegExp, splitLines } from "./strings";
@@ -24,19 +25,24 @@ import {
   yieldToExtensionHostIfNeeded,
 } from "./scan";
 
+const NESTED_USAGE_TOKEN_YIELD_INTERVAL = 1024;
+
 export type ClassUsage = {
   uri: vscode.Uri;
   pos: vscode.Position;
   hint: string | null;
 };
 
-type ClassUsageCacheEntry = { ts: number; refs: ClassUsage[] };
+type NamedClassUsage = ClassUsage & { className: string };
+type ClassUsageCacheEntry<T extends ClassUsage = ClassUsage> = { ts: number; refs: T[] };
 const classUsageCache = new Map<string, ClassUsageCacheEntry>();
+const nestedClassUsageCache = new Map<string, ClassUsageCacheEntry<NamedClassUsage>>();
 let usageGeneration = 0;
 
 export function clearClassUsageCache(): number {
-  const size = classUsageCache.size;
+  const size = classUsageCache.size + nestedClassUsageCache.size;
   classUsageCache.clear();
+  nestedClassUsageCache.clear();
   usageGeneration++;
   return size;
 }
@@ -105,10 +111,13 @@ export function cssModuleSource(uri: vscode.Uri): vscode.Uri | undefined {
 }
 
 async function moduleUsages(
-  file: vscode.Uri, text: string, className: string, moduleUri: vscode.Uri, token: vscode.CancellationToken
-): Promise<ClassUsage[]> {
-  const { imports, references, staticOffsets } = readCssModuleReferences(text, path.extname(file.fsPath).toLowerCase(), className);
-  if (!references.length && !staticOffsets.length) return [];
+  file: vscode.Uri, text: string, accepts: (className: string) => boolean, moduleUri: vscode.Uri, token: vscode.CancellationToken,
+  matches?: (className: string) => boolean
+): Promise<NamedClassUsage[]> {
+  const { imports, references, staticReferences } = readCssModuleReferences(
+    text, path.extname(file.fsPath).toLowerCase(), accepts
+  );
+  if (!references.length && !staticReferences.length) return [];
   const aliases = getAliases(file);
   const names = new Set<string>();
   const referenced = new Set(references.map(ref => ref.name));
@@ -119,27 +128,37 @@ async function moduleUsages(
     if (resolved && path.normalize(resolved) === path.normalize(moduleUri.fsPath)) names.add(binding.name);
   }
 
-  const offsets = staticOffsets.length ? staticOffsets : references.filter(ref => names.has(ref.name)).map(ref => ref.offset);
+  const members = staticReferences.length ? staticReferences : references.filter(ref => names.has(ref.name));
+  // Check the selected nested rule only after stylesheet ownership is known.
+  return usagePositions(file, text, members, matches);
+}
+
+function usagePositions(
+  file: vscode.Uri, text: string, members: readonly { className: string; offset: number }[],
+  matches?: (className: string) => boolean
+): NamedClassUsage[] {
   // Reuse line boundaries rather than scanning the file from its beginning
   // again for each exact usage offset.
-  const matches: ClassUsage[] = [];
+  const usages: NamedClassUsage[] = [];
   let line = 0;
   let lineStart = 0;
   let nextLine = text.indexOf("\n");
-  for (const offset of offsets) {
+  for (const { className, offset } of members) {
+    if (matches && !matches(className)) continue;
     while (nextLine >= 0 && nextLine < offset) {
       line++;
       lineStart = nextLine + 1;
       nextLine = text.indexOf("\n", lineStart);
     }
-    matches.push({
+    usages.push({
       uri: file,
       pos: new vscode.Position(line, offset - lineStart),
       hint: fileHintFromPath(file),
+      className,
     });
-    if (matches.length >= MAX_SEARCH_RESULTS) break;
+    if (usages.length >= MAX_SEARCH_RESULTS) break;
   }
-  return matches;
+  return usages;
 }
 
 export async function findClassUsages(
@@ -165,7 +184,7 @@ export async function findClassUsages(
       if (!text) continue;
       if (!text.includes(tokenText)) continue;
       if (options.moduleUri) {
-        const moduleRefs = await moduleUsages(file, text, tokenText, options.moduleUri, token);
+        const moduleRefs = await moduleUsages(file, text, name => name === tokenText, options.moduleUri, token);
         refs.push(...moduleRefs.slice(0, MAX_SEARCH_RESULTS - refs.length));
         if (refs.length >= MAX_SEARCH_RESULTS) break;
         await yieldToExtensionHostIfNeeded(fileIndex + 1, token);
@@ -227,6 +246,85 @@ export async function findClassUsages(
 
     throwIfCancellationRequested(token);
     if (generation === usageGeneration) classUsageCache.set(key, { ts: now, refs });
+    return refs;
+  });
+}
+
+function* templateClassesInLines(text: string, suffix: string, token: vscode.CancellationToken): Generator<TemplateClassName> {
+  const lines = splitLines(text);
+  let offset = 0;
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    if (lineIndex % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
+    const line = stripComments(lines[lineIndex]);
+    if (line.includes("class") && line.includes(suffix)) {
+      for (const { className, start, end } of templateClassNamesOnLine(line)) {
+        yield { className, start: offset + start, end: offset + end };
+      }
+    }
+    // splitLines strips a CR in CRLF. Keep offsets in the original file.
+    const nextLine = text.indexOf("\n", offset);
+    offset = nextLine < 0 ? text.length : nextLine + 1;
+  }
+}
+
+async function nestedGlobalUsages(
+  file: vscode.Uri, text: string, matcher: NestedClassMatcher, accepts: (className: string) => boolean,
+  token: vscode.CancellationToken
+): Promise<NamedClassUsage[]> {
+  const { references, vueClasses } = readCssModuleReferences(text, path.extname(file.fsPath).toLowerCase(), accepts, true);
+  const seen = new Set<number>();
+  const members: Array<{ className: string; offset: number }> = [];
+  for (const ref of references) {
+    if (!matcher.matches(ref.className) || seen.has(ref.offset)) continue;
+    seen.add(ref.offset);
+    members.push(ref);
+    if (members.length >= MAX_SEARCH_RESULTS) return usagePositions(file, text, members);
+  }
+
+  let inspected = 0;
+  for (const { className, start } of vueClasses ?? templateClassesInLines(text, matcher.suffix, token)) {
+    await yieldToExtensionHostIfNeeded(++inspected, token, NESTED_USAGE_TOKEN_YIELD_INTERVAL);
+    if (seen.has(start) || !accepts(className) || !matcher.matches(className)) continue;
+    seen.add(start);
+    members.push({ className, offset: start });
+    if (members.length >= MAX_SEARCH_RESULTS) break;
+  }
+  members.sort((left, right) => left.offset - right.offset);
+  return usagePositions(file, text, members);
+}
+
+export async function findNestedClassUsages(
+  matcher: NestedClassMatcher,
+  options: WorkspaceScanOptions & { moduleUri?: vscode.Uri; selectorKey: string }
+): Promise<NamedClassUsage[]> {
+  const generation = usageGeneration;
+  const key = scanCacheKey("nested-class-usages",
+    JSON.stringify([options.selectorKey, options.moduleUri?.toString(), generation]), options);
+  const cached = nestedClassUsageCache.get(key);
+  if (cached && Date.now() - cached.ts < CACHE_TTL_MS) return cached.refs;
+
+  return runDedupedCancellableScan(key, options, async (token) => {
+    const refs: NamedClassUsage[] = [];
+    const accepts = (name: string) => name.endsWith(matcher.suffix);
+    const files = await findWorkspaceFiles("**/*.{ts,tsx,js,jsx,vue,svelte,html}", { ...options, token });
+    for (const [fileIndex, file] of files.entries()) {
+      throwIfCancellationRequested(token);
+      const text = await readTextFile(file, { token });
+      if (text?.includes(matcher.suffix)) {
+        const usages = options.moduleUri
+          ? await moduleUsages(file, text, accepts, options.moduleUri, token, name => matcher.matches(name))
+          : await nestedGlobalUsages(file, text, matcher, accepts, token);
+        refs.push(...usages.slice(0, MAX_SEARCH_RESULTS - refs.length).map(usage => ({
+          ...usage,
+          hint: `${usage.hint} (${usage.className})`,
+        })));
+      }
+      if (refs.length >= MAX_SEARCH_RESULTS) break;
+      await yieldToExtensionHostIfNeeded(fileIndex + 1, token);
+    }
+
+    throwIfCancellationRequested(token);
+    if (generation === usageGeneration) nestedClassUsageCache.set(key, { ts: Date.now(), refs });
     return refs;
   });
 }
@@ -297,35 +395,56 @@ export async function findClassUsagesByPrefix(
  * Both pass through source coordinates from the actual style region.
  */
 function classDefinitionPositions(
-  className: string, text: string, language: string, token?: vscode.CancellationToken, includeScoped = true
+  className: string, text: string, language: string, token?: vscode.CancellationToken,
+  templateScope?: { includeComponentScoped: boolean; standaloneModule?: boolean }
 ): vscode.Position[] {
   const direct: vscode.Position[] = [];
   const resolved: vscode.Position[] = [];
   for (const region of styleRegions(text, language)) {
     throwIfCancellationRequested(token);
-    if (region.componentScoped && !includeScoped) continue;
+    if (region.componentScoped && templateScope?.includeComponentScoped === false) continue;
+    const globalOnly = Boolean(templateScope && (templateScope.standaloneModule || region.cssModule));
+    if (globalOnly && !region.text.includes(":global")) continue;
     const lines = splitLines(region.text);
     const position = (line: number, column: number) =>
       new vscode.Position(region.line + line, column + (line === 0 ? region.column : 0));
 
-    if (region.language === "sass") {
-      // Indented Sass has no brace tokens. Keep the existing direct-selector lookup.
+    if (region.language === "sass" && !globalOnly) {
+      // Keep direct lookup for incomplete indented selectors while resolving
+      // generated classes from the complete indentation-based headers below.
       const pattern = new RegExp("\\.(" + escapeRegExp(className) + ")(?![\\w-])");
+      let commentIndent: number | undefined;
       for (let i = 0; i < lines.length; i++) {
         if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-        const line = lines[i];
+        const raw = lines[i];
+        const indent = raw.search(/\S/);
+        if (indent < 0 || (commentIndent !== undefined && indent > commentIndent)) continue;
+        commentIndent = undefined;
+        if (raw.startsWith("//", indent) || raw.startsWith("/*", indent)) {
+          commentIndent = indent;
+          continue;
+        }
+        const line = stripComments(raw);
         const match = pattern.exec(line);
-        if (match && /\s*[{,:]/.test(line.slice(match.index + match[0].length))) {
+        if (match && /\s*[{,:]|^\s*$/.test(line.slice(match.index + match[0].length))) {
           direct.push(position(i, match.index + 1));
+        }
+      }
+      if (region.text.includes("&")) {
+        const selectors = collectCssClassSelectors(lines, parseScssVariables(region.text), className, "sass");
+        throwIfCancellationRequested(token);
+        for (const { line, start } of selectors) {
+          if (lines[line][start] === "&") resolved.push(position(line, start));
         }
       }
       continue;
     }
 
-    const selectors = collectCssClassSelectors(lines, parseScssVariables(region.text));
+    const selectors = collectCssClassSelectors(
+      lines, parseScssVariables(region.text), className, region.language === "sass" ? "sass" : "scss", globalOnly
+    );
     throwIfCancellationRequested(token);
     for (const selector of selectors) {
-      if (selector.className !== className) continue;
       if (lines[selector.line]?.[selector.start] === ".") {
         direct.push(position(selector.line, selector.start + 1));
       } else {
@@ -339,10 +458,12 @@ function classDefinitionPositions(
 export async function findClassDefinitionInDocument(
   className: string,
   document: vscode.TextDocument,
-  token?: vscode.CancellationToken
+  token?: vscode.CancellationToken,
+  lookup: "module" | "template" = "module"
 ): Promise<vscode.Location | null> {
   const first = classDefinitionPositions(
-    className, document.getText(), styleLanguage(document.languageId, document.fileName), token
+    className, document.getText(), styleLanguage(document.languageId, document.fileName), token,
+    lookup === "template" ? { includeComponentScoped: true } : undefined
   )[0];
   return first ? new vscode.Location(document.uri, first) : null;
 }
@@ -362,7 +483,10 @@ export async function findClassDefinitionInWorkspace(
       const text = await readTextFile(file, { token });
       if (!text || (!text.includes(className) && !text.includes("&") && !text.includes("#{"))) continue;
 
-      const positions = classDefinitionPositions(className, text, styleLanguage("", file.fsPath), token, false);
+      const positions = classDefinitionPositions(className, text, styleLanguage("", file.fsPath), token, {
+        includeComponentScoped: false,
+        standaloneModule: Boolean(cssModuleSource(file)),
+      });
       const seen = new Set<string>();
       for (const position of positions) {
         const id = position.line + ":" + position.character;

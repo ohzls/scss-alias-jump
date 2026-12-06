@@ -179,18 +179,22 @@ export function getCssClassUnderCursor(
  * Vue bound class literal expressions, and class:foo (Svelte).
  */
 export function getClassNameUnderCursor(line: string, character: number): string | null {
+  for (const { className, start, end, inclusiveEnd } of templateClassNamesOnLine(line)) {
+    if (character >= start && (character < end || (inclusiveEnd && character === end))) return className;
+  }
+  return null;
+}
+
+export type TemplateClassName = { className: string; start: number; end: number; inclusiveEnd?: boolean };
+
+export function* templateClassNamesOnLine(line: string): Generator<TemplateClassName> {
   // Dynamic bindings must run before static attributes. Otherwise the static
   // `class="..."` matcher can see the `class` substring inside `:class="..."`.
   const boundClassAttr = /(?::class|v-bind:class)\s*=\s*(["'])(.*?)\1/g;
   let boundMatch: RegExpExecArray | null;
   while ((boundMatch = boundClassAttr.exec(line))) {
-    const expression = boundMatch[2];
-    const expressionStart = boundMatch.index + boundMatch[0].indexOf(expression);
-    const expressionEnd = expressionStart + expression.length;
-    if (character < expressionStart || character > expressionEnd) continue;
-
-    const literalClass = classFromBoundClassExpression(expression, expressionStart, character);
-    if (literalClass) return literalClass;
+    const quote = boundMatch[0].indexOf(boundMatch[1], boundMatch[0].indexOf("=") + 1);
+    yield* classNamesInBoundExpression(boundMatch[2], boundMatch.index + quote + 1);
   }
 
   const staticPatterns = [
@@ -202,87 +206,63 @@ export function getClassNameUnderCursor(line: string, character: number): string
     pattern.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(line))) {
-      const classValue = match[3];
       const valueStart = match.index + match[1].length + 1;
-      const className = classFromSpaceSeparatedValue(classValue, valueStart, character);
-      if (className) return className;
+      yield* classNamesInValue(match[3], valueStart);
     }
   }
 
   const svelteDirective = /((?:^|[\s<{])class:)([A-Za-z0-9_-]+)/g;
   let directiveMatch: RegExpExecArray | null;
   while ((directiveMatch = svelteDirective.exec(line))) {
-    const classValue = directiveMatch[2];
-    const classStart = directiveMatch.index + directiveMatch[1].length;
-    const classEnd = classStart + classValue.length;
-    if (character >= classStart && character < classEnd) return classValue;
+    const className = directiveMatch[2];
+    const start = directiveMatch.index + directiveMatch[1].length;
+    yield { className, start, end: start + className.length };
   }
-
-  return null;
 }
 
-function classFromSpaceSeparatedValue(value: string, valueStart: number, character: number): string | null {
+export function* classNamesInValue(value: string, valueStart: number): Generator<TemplateClassName> {
   const classToken = /\S+/g;
   let tokenMatch: RegExpExecArray | null;
   while ((tokenMatch = classToken.exec(value))) {
-    const className = tokenMatch[0].trim();
-    if (!className) continue;
-    const classStart = valueStart + tokenMatch.index;
-    const classEnd = classStart + className.length;
-    if (character >= classStart && character < classEnd) return className;
+    const className = tokenMatch[0];
+    const start = valueStart + tokenMatch.index;
+    yield { className, start, end: start + className.length };
   }
-  return null;
 }
 
-function classFromBoundClassExpression(expression: string, expressionStart: number, character: number): string | null {
+export function* classNamesInBoundExpression(expression: string, expressionStart: number): Generator<TemplateClassName> {
   const bareObjectKey = /(^|[{\[,]\s*)([A-Za-z_$][\w$-]*)\s*:/g;
   let bareKeyMatch: RegExpExecArray | null;
   while ((bareKeyMatch = bareObjectKey.exec(expression))) {
     const className = bareKeyMatch[2];
-    const classStart = expressionStart + bareKeyMatch.index + bareKeyMatch[0].indexOf(className);
-    const classEnd = classStart + className.length;
-    if (character >= classStart && character <= classEnd) return className;
+    const start = expressionStart + bareKeyMatch.index + bareKeyMatch[1].length;
+    yield { className, start, end: start + className.length, inclusiveEnd: true };
   }
 
   const stringLiteral = /(['"])([^'"]*)\1/g;
+  const objectColon = /\s*:/y;
+  let scanned = 0;
+  let previousNonSpace = "";
+  let firstColon = Infinity;
+  let firstQuestion = Infinity;
   let stringMatch: RegExpExecArray | null;
   while ((stringMatch = stringLiteral.exec(expression))) {
-    const afterLiteral = expression.slice(stringMatch.index + stringMatch[0].length);
-    if (/^\s*:/.test(afterLiteral)) {
-      const quotedKey = classFromSpaceSeparatedValue(
-        stringMatch[2],
-        expressionStart + stringMatch.index + 1,
-        character
-      );
-      if (quotedKey) return quotedKey;
-      continue;
+    // Follow the current object segment once as literals advance through it.
+    while (scanned < stringMatch.index) {
+      const char = expression[scanned];
+      if (char === "{" || char === ",") {
+        firstColon = firstQuestion = Infinity;
+      } else if (char === ":") {
+        firstColon = Math.min(firstColon, scanned);
+      } else if (char === "?") {
+        firstQuestion = Math.min(firstQuestion, scanned);
+      }
+      if (/\S/.test(char)) previousNonSpace = char;
+      scanned++;
     }
-    if (isLikelyNonClassStringLiteral(expression, stringMatch.index)) continue;
-
-    const literalClass = classFromSpaceSeparatedValue(
-      stringMatch[2],
-      expressionStart + stringMatch.index + 1,
-      character
-    );
-    if (literalClass) return literalClass;
+    objectColon.lastIndex = stringMatch.index + stringMatch[0].length;
+    const quotedKey = objectColon.test(expression);
+    if (!quotedKey && (/[=<>!]/.test(previousNonSpace) || firstColon < firstQuestion)) continue;
+    yield* classNamesInValue(stringMatch[2], expressionStart + stringMatch.index + 1);
   }
-
-  return null;
-}
-
-function isLikelyNonClassStringLiteral(expression: string, literalStart: number): boolean {
-  const beforeLiteral = expression.slice(0, literalStart);
-  const previousNonSpace = beforeLiteral.trimEnd().slice(-1);
-  if (previousNonSpace && /[=<>!]/.test(previousNonSpace)) return true;
-
-  const lastObjectSegmentStart = Math.max(
-    beforeLiteral.lastIndexOf("{"),
-    beforeLiteral.lastIndexOf(",")
-  ) + 1;
-  const segment = beforeLiteral.slice(lastObjectSegmentStart);
-  const firstColon = segment.indexOf(":");
-  if (firstColon < 0) return false;
-
-  const firstQuestion = segment.indexOf("?");
-  return firstQuestion < 0 || firstColon < firstQuestion;
 }

@@ -16,7 +16,7 @@ import {
 import { findPlaceholderDefinitions } from "../placeholders";
 import { findVariableDefinitionInModule, resolveSassModuleFromUse } from "../sassModule";
 import { debug as dbg } from "../output";
-import { cssModuleSource, findClassDefinitionInDocument, findClassDefinitionInWorkspace, findClassUsages } from "../classUsage";
+import { cssModuleSource, findClassDefinitionInDocument, findClassDefinitionInWorkspace, findClassUsages, findNestedClassUsages } from "../classUsage";
 import { parseScssVariables } from "../scssVariables";
 import { inferCssClassNameAtLine } from "../cssInference";
 import { styleClassAtCursor, styleLanguage } from "../styleSelectors";
@@ -155,22 +155,29 @@ export class ScssAliasDefinitionProvider implements vscode.DefinitionProvider {
       const text = document.getText();
       inferredClassName = inferCssClassNameAtLine(splitLines(text), position.line, parseScssVariables(text));
     }
-    if (inferredClassName) {
-      const usages = await findClassUsages(inferredClassName, {
+    const nestedClass = style?.nestedClass;
+    if (inferredClassName || nestedClass) {
+      const options = {
         forUri: document.uri,
         moduleUri: cssModuleSource(document.uri),
         token,
         timeoutMs: SEARCH_TIMEOUT_MS,
-      }).catch((error) => {
+      };
+      const selector = nestedClass ? `&${nestedClass.suffix}` : `.${inferredClassName}`;
+      const lookup = nestedClass ? findNestedClassUsages(nestedClass, {
+        ...options,
+        selectorKey: JSON.stringify([document.uri.toString(), document.version, position.line, position.character]),
+      }) : findClassUsages(inferredClassName!, options);
+      const usages = await lookup.catch((error) => {
         if (isCancellationError(error)) return [];
         throw error;
       });
       if (usages.length > 0) {
-        if (debug) dbg(this.out, "[hit] Found " + usages.length + " usages of ." + inferredClassName, document.uri);
+        if (debug) dbg(this.out, `[hit] Found ${usages.length} usages of ${selector}`, document.uri);
         const locations = usages.map((usage) => new vscode.Location(usage.uri, usage.pos));
         return locations.length === 1 ? locations[0] : locations;
       }
-      if (debug) dbg(this.out, "[miss] No usages found for ." + inferredClassName, document.uri);
+      if (debug) dbg(this.out, `[miss] No usages found for ${selector}`, document.uri);
     }
 
     // 0c) Template class attribute jump (Vue/Svelte)
@@ -186,7 +193,7 @@ export class ScssAliasDefinitionProvider implements vscode.DefinitionProvider {
         }
 
         // First, try to find in the same document (for SFC with <style> block)
-        const localDef = await findClassDefinitionInDocument(classMatch, document);
+        const localDef = await findClassDefinitionInDocument(classMatch, document, token, "template");
         if (localDef) {
           if (debug) dbg(this.out, `[hit] class "${classMatch}" found in same document`, document.uri);
           return localDef;

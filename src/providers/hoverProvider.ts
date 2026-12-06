@@ -14,7 +14,7 @@ import {
 } from "../cursorTokens";
 import { inferCssClassNameAtLine } from "../cssInference";
 import { styleClassAtCursor, styleLanguage } from "../styleSelectors";
-import { cssModuleSource, findClassUsages } from "../classUsage";
+import { cssModuleSource, findClassUsages, findNestedClassUsages } from "../classUsage";
 import { findExtendReferences } from "../extendRefs";
 import { isCancellationError } from "../scan";
 import { inferNestedPlaceholderNameAtLine, inferPlaceholderNameFromOpenStack } from "../placeholders";
@@ -86,24 +86,36 @@ export class ScssAliasHoverProvider implements vscode.HoverProvider {
         className = direct?.className ?? (amp ? inferCssClassNameAtLine(lines, position.line, variables) : null);
       }
 
-      if (className) {
+      const nestedClass = style?.nestedClass;
+      if (className || nestedClass) {
         if (!isHoverWorkspaceScanEnabled(document.uri)) return null;
         if (token.isCancellationRequested) return null;
-        const refs = await findClassUsages(className, {
+        const nestedRefs = nestedClass ? await findNestedClassUsages(nestedClass, {
           forUri: document.uri,
           moduleUri: cssModuleSource(document.uri),
           token,
           timeoutMs: SEARCH_TIMEOUT_MS,
-        }).catch((error) => {
-          if (isCancellationError(error)) return [];
-          return [];
-        });
+          selectorKey: JSON.stringify([document.uri.toString(), document.version, position.line, position.character]),
+        }).catch(() => []) : undefined;
+        const refs = nestedRefs ?? await findClassUsages(className!, {
+          forUri: document.uri,
+          moduleUri: cssModuleSource(document.uri),
+          token,
+          timeoutMs: SEARCH_TIMEOUT_MS,
+        }).catch(() => []);
+        if (token.isCancellationRequested) return null;
+        const matchedNames = new Set(nestedRefs?.map(ref => ref.className));
+        const selector = nestedClass
+          ? matchedNames.size === 1 ? `.${matchedNames.values().next().value}` : `&${nestedClass.suffix}`
+          : `.${className}`;
         const md = new vscode.MarkdownString();
         md.isTrusted = true;
-        md.appendMarkdown(`**.${className}**\n\n`);
+        md.appendMarkdown(`**${selector}**\n\n`);
         md.appendMarkdown(`class usages in workspace: **${refs.length}**\n\n`);
 
-        const showAllArgs = [document.uri.toString(), className];
+        const showAllArgs = nestedClass
+          ? [document.uri.toString(), `&${nestedClass.suffix}`, position.line, position.character, document.version]
+          : [document.uri.toString(), className];
         const showAllUri = vscode.Uri.parse(
           `command:${SHOW_CLASS_USAGES_CMD}?${encodeURIComponent(JSON.stringify(showAllArgs))}`
         );
