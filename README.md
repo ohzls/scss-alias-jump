@@ -220,11 +220,21 @@ npm run publish:marketplace:dry
 
 ### Publish to VS Code Marketplace
 
-Prerequisites:
+On the [Marketplace publisher management page](https://marketplace.visualstudio.com/manage/publishers/), open the `seongwonseo` publisher and create a **Trusted Publishing** policy with the following settings.
 
-1. Create or verify the Marketplace publisher id in `package.json` (`seongwonseo`).
-2. Create an Azure DevOps Personal Access Token with Marketplace `Manage` scope.
-3. Store it as `VSCE_PAT` locally or as the GitHub repository secret `VSCE_PAT`.
+| Field | Value |
+| --- | --- |
+| Policy name | SCSS Alias Jump release |
+| Repository owner | `ohzls` |
+| Repository | `scss-alias-jump` |
+| Workflow | `publish-vscode-extension.yml` |
+| Environment | Leave blank |
+
+Pushing a release tag such as `v0.3.9` builds from that tag and publishes the verified VSIX with GitHub OpenID Connect. The build job has repository read access. The separate publishing job verifies the same-run artifact and requests the short-lived Marketplace credential.
+
+To replay an existing release, run **Publish VS Code Extension** from the `main` branch and supply the release tag and expected full commit SHA. For `v0.3.8`, use `078741a3b64bbee9bffe3db3e66a2e396af3d5cd`. The workflow checks that the tag resolves to that commit before it builds. Keep `dry_run=true` to verify the build and inspect its **marketplace-vsix** artifact. Use `dry_run=false` to publish after verifying that artifact and the Marketplace policy.
+
+A successful workflow with duplicate handling enabled may report an already published version. Check the exact Marketplace version separately to confirm it can be downloaded.
 
 Local dry run:
 
@@ -232,19 +242,7 @@ Local dry run:
 npm run publish:marketplace:dry
 ```
 
-Local publish:
-
-```bash
-VSCE_PAT=... npm run publish:marketplace -- --skip-duplicate
-```
-
-The publish script validates `package.json`/`package-lock.json` version parity, requires a dated `CHANGELOG.md` entry for the current version, builds the verified VSIX, then publishes that exact VSIX via `vsce publish --packagePath`.
-
-GitHub Actions:
-
-- `CI` runs on pushes to `main` and pull requests, covering `npm ci`, `compile`, parser contract tests, `verify:stability`, and `npm audit --omit=dev`.
-- `Publish VS Code Extension` can be run manually with `dry_run=true` for validation only.
-- Pushing a `v*` tag publishes with `--skip-duplicate` using the `VSCE_PAT` secret.
+The local publish script still supports `VSCE_PAT` in the current shell. The GitHub workflow uses Trusted Publishing.
 
 ## Recent Updates
 

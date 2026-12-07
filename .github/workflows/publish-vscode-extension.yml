@@ -3,6 +3,14 @@ name: Publish VS Code Extension
 on:
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: "Existing release tag, for example v0.3.8"
+        required: true
+        type: string
+      expected_commit:
+        description: "Full commit SHA that the release tag must point to"
+        required: true
+        type: string
       dry_run:
         description: "Build and validate only; do not publish"
         required: true
@@ -21,37 +29,148 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-vscode-extension-${{ github.ref }}
+  group: publish-vscode-extension-${{ inputs.release_tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  publish:
+  build:
+    if: github.repository == 'ohzls/scss-alias-jump' && ((github.event_name == 'push' && !github.event.deleted) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
+      sha256: ${{ steps.package.outputs.sha256 }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Validate release request
+        id: release
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+          EXPECTED_COMMIT: ${{ github.event_name == 'push' && github.sha || inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Expected a release tag in the form vMAJOR.MINOR.PATCH."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_COMMIT" =~ ^[a-fA-F0-9]{40}$ ]]; then
+            echo "Expected a full 40-character commit SHA."
+            exit 1
+          fi
+          EXPECTED_COMMIT="$(printf '%s' "$EXPECTED_COMMIT" | tr 'A-F' 'a-f')"
+          printf 'ref=refs/tags/%s\nversion=%s\nexpected_commit=%s\n' \
+            "$RELEASE_TAG" "${RELEASE_TAG#v}" "$EXPECTED_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.release.outputs.ref }}
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-          cache: npm
+
+      - name: Confirm release commit and version
+        id: source
+        env:
+          EXPECTED_COMMIT: ${{ steps.release.outputs.expected_commit }}
+          EXPECTED_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual_commit="$(git rev-parse --verify 'HEAD^{commit}')"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            EXPECTED_COMMIT="$(git rev-parse --verify "${EXPECTED_COMMIT}^{commit}")"
+          fi
+          if [[ "$actual_commit" != "$EXPECTED_COMMIT" ]]; then
+            echo "Release tag resolves to $actual_commit, expected $EXPECTED_COMMIT."
+            exit 1
+          fi
+          node <<'NODE'
+          const { name, publisher, version } = require('./package.json');
+          if (name !== 'scss-alias-jump' || publisher !== 'seongwonseo' || version !== process.env.EXPECTED_VERSION) {
+            console.error('Release package identity or version does not match the requested tag.');
+            process.exit(1);
+          }
+          NODE
+          printf 'commit=%s\n' "$actual_commit" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Publish or dry run
+      - name: Build verified VSIX
+        id: package
+        run: |
+          set -euo pipefail
+          npm run publish:marketplace:dry -- --out "$RUNNER_TEMP/scss-alias-jump.vsix"
+          checksum="$(sha256sum "$RUNNER_TEMP/scss-alias-jump.vsix" | cut -d ' ' -f 1)"
+          printf 'sha256=%s\n' "$checksum" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release VSIX
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: marketplace-vsix
+          path: ${{ runner.temp }}/scss-alias-jump.vsix
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.dry_run == false))
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Download release VSIX
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: marketplace-vsix
+          path: ${{ runner.temp }}/marketplace
+
+      - name: Verify release VSIX
         env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_COMMIT: ${{ needs.build.outputs.commit }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          path = Path(os.environ['RUNNER_TEMP']) / 'marketplace' / 'scss-alias-jump.vsix'
+          with path.open('rb') as stream:
+              checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
+          if checksum != os.environ['EXPECTED_SHA256']:
+              raise SystemExit('The VSIX does not match the same-run build checksum.')
+
+          with ZipFile(path) as archive:
+              manifest_path = 'extension/package.json'
+              if archive.namelist().count(manifest_path) != 1:
+                  raise SystemExit('The VSIX must contain exactly one package manifest.')
+              manifest = json.loads(archive.read(manifest_path))
+          identity = (manifest.get('publisher'), manifest.get('name'), manifest.get('version'))
+          expected = ('seongwonseo', 'scss-alias-jump', os.environ['EXPECTED_VERSION'])
+          if identity != expected:
+              raise SystemExit('The VSIX package identity or version does not match the release.')
+          print(f"Verified {identity[0]}.{identity[1]}@{identity[2]} from {os.environ['EXPECTED_COMMIT']} ({checksum}).")
+          PY
+
+      - name: Publish with Marketplace Trusted Publishing
+        env:
           SKIP_DUPLICATE: ${{ github.event_name == 'push' || inputs.skip_duplicate }}
         run: |
           set -euo pipefail
+          cd "$RUNNER_TEMP/marketplace"
           args=()
-          if [ "${DRY_RUN}" = "true" ]; then
-            args+=(--dry-run)
-          fi
-          if [ "${SKIP_DUPLICATE}" = "true" ]; then
+          if [[ "$SKIP_DUPLICATE" == true ]]; then
             args+=(--skip-duplicate)
           fi
-          npm run publish:marketplace -- "${args[@]}"
+          npm exec --yes --ignore-scripts --package=@vscode/vsce@4.1.1 -- \
+            vsce publish --oidc --packagePath scss-alias-jump.vsix "${args[@]}"
