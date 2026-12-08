@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-08
+
+### Fixed
+- Recognize common POSIX path normalizers, `path.dirname(fileURLToPath(import.meta.url))`, composed absolute `const` path bases, and `...Object.entries({...}).map(([find, replacement]) => ({ find, replacement }))` in static Vite config alias parsing.
+- Route CSS Module alias imports (`resolveCssModulePath`) through `resolveSassAliasToAbsolute` so nested Vite configs work in parent monorepo workspaces.
+
 ## [0.3.11] - 2026-12-08
 
 ### Fixed
