@@ -532,7 +532,7 @@ const definitionProvider = read('src/providers/definitionProvider.ts');
 check('definition provider passes imported CSS Module namespaces into cursor parser', definitionProvider.includes('findCssModuleImportVars') && definitionProvider.includes('getCssModuleClassUnderCursor(document, position, cssModuleImportVars)'));
 
 const classUsage = read('src/classUsage.ts');
-check('CSS Module reverse usage scan uses imported namespaces', classUsage.includes('findCssModuleImportVars') && classUsage.includes('buildCssModuleUsagePatterns'));
+check('CSS Module reverse usage scan uses imported namespaces', classUsage.includes('findCssModuleImportVars') && classUsage.includes('readCssModuleReferences'));
 
 const sassResolve = read('src/sassResolve.ts');
 check('sass resolver negative cache is short-lived', sassResolve.includes('NEGATIVE_CACHE_TTL_MS'));

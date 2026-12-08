@@ -3,9 +3,8 @@ import * as vscode from "vscode";
 import { readTextFile } from "./fsText";
 import { findCssModuleImportVars, resolveCssModulePath } from "./cssModules";
 import { readCssModuleReferences } from "./cssModuleReferences";
-import { templateClassNamesOnLine, type TemplateClassName } from "./cursorTokens";
 import { getAliases } from "./settings";
-import { stripComments, tokenBoundaryOk } from "./textScan";
+import { stripComments } from "./textScan";
 import { collectCssClassSelectors, type NestedClassMatcher } from "./cssInference";
 import { parseScssVariables } from "./scssVariables";
 import { styleLanguage, styleRegions } from "./styleSelectors";
@@ -67,43 +66,6 @@ function lineHasClassUsageSignal(line: string, cssModuleImportVars: readonly str
     line.includes("$style[") ||       // CSS Modules bracket access (Vue)
     cssModuleImportVars.some((importVar) => line.includes(`${importVar}.`) || line.includes(`${importVar}[`))
   );
-}
-
-type CssModuleUsagePattern = {
-  re: RegExp;
-  classStart: (match: RegExpExecArray) => number;
-};
-
-function classNameStart(match: RegExpExecArray, tokenText: string): number {
-  return match.index + match[0].lastIndexOf(tokenText);
-}
-
-function buildCssModuleUsagePatterns(importVars: readonly string[], tokenText: string): CssModuleUsagePattern[] {
-  const token = escapeRegExp(tokenText);
-  const patterns = importVars.flatMap((importVar) => {
-    const ns = escapeRegExp(importVar);
-    return [
-      {
-        re: new RegExp(`\\b${ns}\\.${token}(?![A-Za-z0-9_])`, "g"),
-        classStart: (match: RegExpExecArray) => classNameStart(match, tokenText),
-      },
-      {
-        re: new RegExp(`\\b${ns}\\s*\\[\\s*(['"])${token}\\1\\s*\\]`, "g"),
-        classStart: (match: RegExpExecArray) => classNameStart(match, tokenText),
-      },
-    ];
-  });
-  patterns.push(
-    {
-      re: new RegExp(`\\$style\\.${token}(?![A-Za-z0-9_])`, "g"),
-      classStart: (match: RegExpExecArray) => classNameStart(match, tokenText),
-    },
-    {
-      re: new RegExp(`\\$style\\s*\\[\\s*(['"])${token}\\1\\s*\\]`, "g"),
-      classStart: (match: RegExpExecArray) => classNameStart(match, tokenText),
-    }
-  );
-  return patterns;
 }
 
 export function cssModuleSource(uri: vscode.Uri): vscode.Uri | undefined {
@@ -190,56 +152,12 @@ export async function findClassUsages(
         await yieldToExtensionHostIfNeeded(fileIndex + 1, token);
         continue;
       }
-      const cssModuleImportVars = findCssModuleImportVars(text);
-
-      const lines = splitLines(text);
-      for (let i = 0; i < lines.length; i++) {
-        if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-        const raw = lines[i] ?? "";
-        const line = stripComments(raw);
-        if (!line.includes(tokenText)) continue;
-        if (!lineHasClassUsageSignal(line, cssModuleImportVars)) continue;
-
-        // First check for CSS Modules usage (`styles.mainMenu`, `layout.mainMenu`,
-        // or Vue `$style.mainMenu`).
-        const cssModulesPatterns = buildCssModuleUsagePatterns(cssModuleImportVars, tokenText);
-
-        let foundCssModules = false;
-        for (const usagePattern of cssModulesPatterns) {
-          usagePattern.re.lastIndex = 0;
-          let match: RegExpExecArray | null;
-          while ((match = usagePattern.re.exec(line))) {
-            refs.push({
-              uri: file,
-              pos: new vscode.Position(i, usagePattern.classStart(match)),
-              hint: fileHintFromPath(file),
-            });
-            foundCssModules = true;
-            if (refs.length >= MAX_SEARCH_RESULTS) break;
-          }
-          if (refs.length >= MAX_SEARCH_RESULTS) break;
-        }
-
-        // Then check for regular class usage (class="mainMenu") only if not CSS Modules
-        if (!foundCssModules) {
-          let from = 0;
-          while (true) {
-            const idx = line.indexOf(tokenText, from);
-            if (idx < 0) break;
-            from = idx + tokenText.length;
-            if (!tokenBoundaryOk(line, idx, tokenText.length)) continue;
-
-            refs.push({
-              uri: file,
-              pos: new vscode.Position(i, idx),
-              hint: fileHintFromPath(file),
-            });
-            if (refs.length >= MAX_SEARCH_RESULTS) break;
-          }
-        }
-
-        if (refs.length >= MAX_SEARCH_RESULTS) break;
-      }
+      const globalRefs = await globalUsages(file, text, name => name === tokenText, token);
+      refs.push(...globalRefs.slice(0, MAX_SEARCH_RESULTS - refs.length).map(({ uri, pos }) => ({
+        uri,
+        pos,
+        hint: fileHintFromPath(file),
+      })));
       if (refs.length >= MAX_SEARCH_RESULTS) break;
       await yieldToExtensionHostIfNeeded(fileIndex + 1, token);
     }
@@ -250,41 +168,26 @@ export async function findClassUsages(
   });
 }
 
-function* templateClassesInLines(text: string, suffix: string, token: vscode.CancellationToken): Generator<TemplateClassName> {
-  const lines = splitLines(text);
-  let offset = 0;
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    if (lineIndex % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-    const line = stripComments(lines[lineIndex]);
-    if (line.includes("class") && line.includes(suffix)) {
-      for (const { className, start, end } of templateClassNamesOnLine(line)) {
-        yield { className, start: offset + start, end: offset + end };
-      }
-    }
-    // splitLines strips a CR in CRLF. Keep offsets in the original file.
-    const nextLine = text.indexOf("\n", offset);
-    offset = nextLine < 0 ? text.length : nextLine + 1;
-  }
-}
-
-async function nestedGlobalUsages(
-  file: vscode.Uri, text: string, matcher: NestedClassMatcher, accepts: (className: string) => boolean,
-  token: vscode.CancellationToken
+async function globalUsages(
+  file: vscode.Uri, text: string, accepts: (className: string) => boolean,
+  token: vscode.CancellationToken, matches?: (className: string) => boolean
 ): Promise<NamedClassUsage[]> {
-  const { references, vueClasses } = readCssModuleReferences(text, path.extname(file.fsPath).toLowerCase(), accepts, true);
+  const { references, templateClasses } = readCssModuleReferences(
+    text, path.extname(file.fsPath).toLowerCase(), accepts, true
+  );
   const seen = new Set<number>();
   const members: Array<{ className: string; offset: number }> = [];
   for (const ref of references) {
-    if (!matcher.matches(ref.className) || seen.has(ref.offset)) continue;
+    if ((matches && !matches(ref.className)) || seen.has(ref.offset)) continue;
     seen.add(ref.offset);
     members.push(ref);
     if (members.length >= MAX_SEARCH_RESULTS) return usagePositions(file, text, members);
   }
 
   let inspected = 0;
-  for (const { className, start } of vueClasses ?? templateClassesInLines(text, matcher.suffix, token)) {
+  for (const { className, start } of templateClasses ?? []) {
     await yieldToExtensionHostIfNeeded(++inspected, token, NESTED_USAGE_TOKEN_YIELD_INTERVAL);
-    if (seen.has(start) || !accepts(className) || !matcher.matches(className)) continue;
+    if (seen.has(start) || !accepts(className) || (matches && !matches(className))) continue;
     seen.add(start);
     members.push({ className, offset: start });
     if (members.length >= MAX_SEARCH_RESULTS) break;
@@ -313,7 +216,7 @@ export async function findNestedClassUsages(
       if (text?.includes(matcher.suffix)) {
         const usages = options.moduleUri
           ? await moduleUsages(file, text, accepts, options.moduleUri, token, name => matcher.matches(name))
-          : await nestedGlobalUsages(file, text, matcher, accepts, token);
+          : await globalUsages(file, text, accepts, token, name => matcher.matches(name));
         refs.push(...usages.slice(0, MAX_SEARCH_RESULTS - refs.length).map(usage => ({
           ...usage,
           hint: `${usage.hint} (${usage.className})`,
@@ -402,8 +305,13 @@ function classDefinitionPositions(
   const resolved: vscode.Position[] = [];
   for (const region of styleRegions(text, language)) {
     throwIfCancellationRequested(token);
-    if (region.componentScoped && templateScope?.includeComponentScoped === false) continue;
-    const globalOnly = Boolean(templateScope && (templateScope.standaloneModule || region.cssModule));
+    const globalOnly = Boolean(
+      templateScope && (
+        templateScope.standaloneModule ||
+        region.cssModule ||
+        (region.componentScoped && templateScope.includeComponentScoped === false)
+      )
+    );
     if (globalOnly && !region.text.includes(":global")) continue;
     const lines = splitLines(region.text);
     const position = (line: number, column: number) =>

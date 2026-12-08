@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Support static CommonJS (`module.exports`, `require`), immutable/single-use `const` bindings, and `new URL(..., import.meta.url).pathname` in Vite `resolve.alias` config parsing.
+- Resolve explicit `:global` selectors inside external `.vue` `<style scoped>` and `.svelte` `<style>` blocks during template class navigation.
+
+### Fixed
+- Parse multiline class attributes and skip HTML comments and script/TS string decoys consistently across HTML, Svelte, Vue, TS/JS/JSX, and multiline Vue/Svelte forward jumps.
+
 ## [0.3.9] - 2026-12-08
 
 ### Added

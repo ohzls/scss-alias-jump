@@ -523,3 +523,21 @@ it('handles multi-root isolation, virtual Vue backing paths, cancellation, cache
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
 });
+
+it('resolves static CommonJS vite.config.cjs aliases without executing side effects', t => {
+  const { root, destinations } = runProbe(t, sharedUse, [sharedUse.indexOf('__reset')], [], {
+    files: {
+      'vite.config.cjs': [
+        "const fs = require('node:fs');",
+        "const { resolve } = require('node:path');",
+        "const { defineConfig } = require('vite');",
+        "fs.writeFileSync(resolve(__dirname, 'cjs-executed'), 'unexpected');",
+        "const TARGET = resolve(__dirname, 'cjs-styles');",
+        'module.exports = defineConfig(() => ({ resolve: { alias: { "@scss": TARGET } } }));',
+      ].join('\n'),
+      'cjs-styles/_base/__reset.scss': '',
+    },
+  });
+  assert.equal(destinations[0]?.[0]?.targetUri.fsPath, join(root, 'cjs-styles', '_base', '__reset.scss'));
+  assert.equal(existsSync(join(root, 'cjs-executed')), false);
+});

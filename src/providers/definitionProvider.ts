@@ -8,11 +8,11 @@ import {
   getImportPathUnderCursorOnLine,
   getNamespacedVarRefUnderCursor,
   parseUseNamespaceMap,
-  getClassNameUnderCursor,
   getCssClassUnderCursor,
   getAmpSegmentUnderCursor,
   getCssModuleClassUnderCursor,
 } from "../cursorTokens";
+import { getTemplateClassAtOffset } from "../cssModuleReferences";
 import { findPlaceholderDefinitions } from "../placeholders";
 import { findVariableDefinitionInModule, resolveSassModuleFromUse } from "../sassModule";
 import { debug as dbg } from "../output";
@@ -182,7 +182,11 @@ export class ScssAliasDefinitionProvider implements vscode.DefinitionProvider {
 
     // 0c) Template class attribute jump (Vue/Svelte)
     if (document.languageId === "vue" || document.languageId === "svelte") {
-      const classMatch = getClassNameUnderCursor(line, position.character);
+      const classMatch = getTemplateClassAtOffset(
+        document.getText(),
+        document.languageId === "svelte" ? ".svelte" : ".vue",
+        document.offsetAt(position)
+      );
       if (classMatch) {
         if (debug) {
           dbg(

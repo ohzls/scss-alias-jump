@@ -45,7 +45,8 @@ class Hover {
 
 const languageByExtension = {
   '.scss': 'scss', '.sass': 'sass', '.css': 'css',
-  '.vue': 'vue', '.svelte': 'svelte', '.tsx': 'typescriptreact',
+  '.vue': 'vue', '.svelte': 'svelte', '.html': 'html',
+  '.tsx': 'typescriptreact', '.ts': 'typescript', '.jsx': 'javascriptreact', '.js': 'javascript',
 };
 let root;
 async function openDocument(uri) {
@@ -462,5 +463,117 @@ it('keeps CSS Module shorthand scope through a selector function’s list and re
   }
   for (const name of ['third', 'inner', 'private']) {
     assert.deepEqual(await definitions(view, name, 2), [], name);
+  }
+});
+
+it('finds multiline HTML, Svelte, JSX, and clsx usages while ignoring comments and scripts', async context => {
+  const { 'panel.scss': style, 'plain.html': html, 'View.svelte': svelte, 'Logic.ts': ts, 'Comp.tsx': tsx } = await workspace(context, {
+    'panel.scss': '.left, .right { &-heading { color: red; } }\n.solo-heading { color: blue; }\n',
+    'plain.html': [
+      '<!-- <div class="left-heading solo-heading"></div> -->',
+      '<script>const decoy = \'<div class="right-heading solo-heading"></div>\';</script>',
+      '<div class="',
+      '  right-heading solo-heading',
+      '"></div>',
+    ].join('\r\n'),
+    'View.svelte': [
+      '<!-- <div class="left-heading solo-heading"></div> -->',
+      '<script>const decoy = \'<div class="right-heading solo-heading"></div>\'; let ok = true;</script>',
+      '<div class="',
+      '  right-heading',
+      '" class:left-heading={ok} class:solo-heading></div>',
+      '<span class={"left-heading"} />',
+      '<p class="base {ok ? \'right-heading\' : \'\'}"></p>',
+    ].join('\r\n'),
+    'Logic.ts': [
+      '// <div class="right-heading solo-heading"></div>',
+      'const decoy = \'<div class="right-heading solo-heading"></div>\';',
+      'const tpl = `<div class="left-heading solo-heading"></div>`;',
+      'export const cls = clsx("right-heading", mode === "left-heading" && "left-heading", "solo-heading");',
+    ].join('\n'),
+    'Comp.tsx': [
+      'const decoy = \'<div className="right-heading"></div>\';',
+      'export const view = <div className="\n  left-heading\n" />;',
+    ].join('\n'),
+  });
+
+  const expectedNested = [
+    at(tsx, '  left-heading', 2),
+    at(ts, 'clsx("right-heading"', 6),
+    at(ts, '&& "left-heading"', 4),
+    at(svelte, '  right-heading', 2),
+    at(svelte, 'left-heading={ok}'),
+    at(svelte, '{"left-heading"}', 2),
+    at(svelte, "ok ? 'right-heading'", 6),
+    [html.uri.toString(), 3, 2],
+  ];
+  assert.deepEqual(await definitions(style, '&-heading', 2), expectedNested);
+
+  assert.deepEqual(await definitions(style, '.solo-heading', 2), [
+    [ts.uri.toString(), 3, ts.getText().split('\n')[3].indexOf('solo-heading')],
+    [svelte.uri.toString(), 4, 32],
+    [html.uri.toString(), 3, 16],
+  ]);
+});
+
+it('jumps from multiline Vue and Svelte template classes and ignores HTML comments', async context => {
+  const { 'panel.scss': style, 'Panel.vue': vue, 'View.svelte': svelte } = await workspace(context, {
+    'panel.scss': '.root { &-title { color: red; } }\n',
+    'Panel.vue': [
+      '<template>',
+      '  <!-- <div class="root-title"></div> -->',
+      '  <div class="',
+      '    root-title',
+      '  "></div>',
+      '</template>',
+      '<script>const x = \'<div class="root-title"></div>\';</script>',
+    ].join('\n'),
+    'View.svelte': [
+      '<!-- <div class="root-title"></div> -->',
+      '<div class="',
+      '  root-title',
+      '"></div>',
+    ].join('\n'),
+  });
+
+  assert.deepEqual(await definitions(vue, '    root-title', 5), [at(style, '&-title')]);
+  assert.deepEqual(await definitions(vue, '<!-- <div class="root-title"', 18), []);
+  assert.deepEqual(await definitions(svelte, '  root-title', 3), [at(style, '&-title')]);
+  assert.deepEqual(await definitions(svelte, '<!-- <div class="root-title"', 18), []);
+});
+
+it('resolves explicit :global selectors in foreign scoped Vue and Svelte styles while keeping local classes private', async context => {
+  const { 'Other.vue': otherVue, 'Other.svelte': otherSvelte, 'OtherSass.vue': otherSass, 'Panel.vue': view } = await workspace(context, {
+    'Other.vue': [
+      '<style scoped lang="scss">',
+      '.private { color: red; }',
+      ':deep(.child) { color: blue; }',
+      '/* :global(.ghost) { color: gray; } */',
+      ':global(.exposed) { color: green; }',
+      ':global(.outer) .scoped-descendant { color: yellow; }',
+      ':global { .nested { &-item { color: purple; } } }',
+      '</style>',
+    ].join('\n'),
+    'Other.svelte': '<style lang="scss">.svelte-local {} :global(.svelte-global) {}</style>\n',
+    'OtherSass.vue': [
+      '<style scoped lang="sass">',
+      '.sass-local',
+      '  color: red',
+      ':global .sass-global',
+      '  &-item',
+      '    color: blue',
+      '</style>',
+    ].join('\n'),
+    'Panel.vue': '<template><div class="exposed outer nested-item svelte-global sass-global-item private child ghost scoped-descendant svelte-local sass-local"></div></template>\n',
+  });
+
+  assert.deepEqual(await definitions(view, 'exposed', 2), [at(otherVue, '.exposed', 1)]);
+  assert.deepEqual(await definitions(view, 'outer', 2), [at(otherVue, '.outer', 1)]);
+  assert.deepEqual(await definitions(view, 'nested-item', 2), [at(otherVue, '&-item')]);
+  assert.deepEqual(await definitions(view, 'svelte-global', 2), [at(otherSvelte, '.svelte-global', 1)]);
+  assert.deepEqual(await definitions(view, 'sass-global-item', 2), [at(otherSass, '&-item')]);
+
+  for (const hidden of ['private', 'child', 'ghost', 'scoped-descendant', 'svelte-local', 'sass-local']) {
+    assert.deepEqual(await definitions(view, hidden, 2), [], hidden);
   }
 });

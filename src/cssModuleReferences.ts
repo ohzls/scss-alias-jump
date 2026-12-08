@@ -1,14 +1,21 @@
 import { classNamesInBoundExpression, classNamesInValue, type TemplateClassName } from "./cursorTokens";
 
 type Token = { value: string; offset: number; string?: true };
-type CodeSection = { text: string; offset: number; template?: true; staticClass?: true; boundClass?: true };
+type CodeSection = {
+  text: string;
+  offset: number;
+  template?: true;
+  staticClass?: true;
+  boundClass?: true;
+  directiveClass?: true;
+};
 type ModuleImport = { name: string; path: string };
 type ModuleReference = { name: string; className: string; offset: number };
 
 const STYLE_IMPORT = /(?:\.module(?:\.(?:scss|sass|css))?|\.(?:scss|sass|css))$/;
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 
-function tokenize(text: string, jsx = false): Token[] {
+function tokenize(text: string, jsx = false, jsxSections?: CodeSection[]): Token[] {
   const items: Token[] = [];
   const tokens = /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\\r\n])*(?:"|(?=\r|\n|$))|'(?:\\[\s\S]|[^'\\\r\n])*(?:'|(?=\r|\n|$))|[A-Za-z_$][\w$]*|\?\.|=>|\.\.\.|[^\s]/g;
   const expressionStarts = new Set(["=", "(", "[", "{", ",", ":", ";", "return", "=>", "!"]);
@@ -38,6 +45,7 @@ function tokenize(text: string, jsx = false): Token[] {
   let jsxRejectedBefore = 0;
   function element(start: number, depth: number): number | undefined {
     const before = items.length;
+    const beforeSections = jsxSections?.length ?? 0;
     items.push({ value: "(", offset: start });
     const stack: string[] = [];
     let i = start;
@@ -61,9 +69,48 @@ function tokenize(text: string, jsx = false): Token[] {
           const quote = text[i++];
           while (i < text.length && text[i] !== quote) i++;
           i++;
-        } else if (text[i] === "{") i = interpolation(i, depth);
-        else if (text[i] === "<") break;
-        else i++;
+        } else if (text[i] === "{") {
+          i = interpolation(i, depth);
+        } else if (text[i] === "<") {
+          break;
+        } else if (/[A-Za-z_$]/.test(text[i])) {
+          const nameStart = i;
+          while (i < text.length && /[\w$:-]/.test(text[i])) i++;
+          const attrName = text.slice(nameStart, i);
+          let j = i;
+          while (j < text.length && /\s/.test(text[j])) j++;
+          if (text[j] === "=") {
+            j++;
+            while (j < text.length && /\s/.test(text[j])) j++;
+            if (text[j] === "'" || text[j] === '"') {
+              const quote = text[j++];
+              const valueStart = j;
+              while (j < text.length && text[j] !== quote) j++;
+              if (!closing && jsxSections && (attrName === "className" || attrName === "class")) {
+                jsxSections.push({ text: text.slice(valueStart, j), offset: valueStart, template: true, staticClass: true });
+              }
+              i = j < text.length ? j + 1 : j;
+              continue;
+            }
+            if (text[j] === "{") {
+              const openBrace = j;
+              i = interpolation(j, depth);
+              const closeEnd = text[i - 1] === "}" ? i - 1 : i;
+              if (!closing && jsxSections && (attrName === "className" || attrName === "class")) {
+                jsxSections.push({
+                  text: text.slice(openBrace + 1, closeEnd),
+                  offset: openBrace + 1,
+                  template: true,
+                  boundClass: true,
+                });
+              }
+              continue;
+            }
+            i = j;
+          }
+        } else {
+          i++;
+        }
       }
       if (text[i] !== ">") break;
       if (closing) {
@@ -76,6 +123,7 @@ function tokenize(text: string, jsx = false): Token[] {
       i++;
     }
     items.length = before;
+    if (jsxSections) jsxSections.length = beforeSections;
     // Rejected TSX lookalikes (including generic parameters) must not lead to
     // repeated scans of the same malformed markup.
     jsxRejectedBefore = i;
@@ -298,10 +346,9 @@ function shadowedBindings(tokens: Token[], names: Set<string>): Map<string, Arra
   return shadows;
 }
 
-function referencesInSection(
-  section: CodeSection, names: Set<string>, accepts: (className: string) => boolean, jsx: boolean
+function referencesInSectionTokens(
+  section: CodeSection, tokens: Token[], names: Set<string>, accepts: (className: string) => boolean
 ): ModuleReference[] {
-  const tokens = tokenize(section.text, jsx);
   const shadows = shadowedBindings(tokens, names);
   const shadowCursor = new Map<string, number>();
   const refs: ModuleReference[] = [];
@@ -337,6 +384,24 @@ function referencesInSection(
   return refs;
 }
 
+function helperCallClasses(section: CodeSection, tokens: Token[]): CodeSection[] {
+  if (!tokens.some(t => !t.string && (t.value === "clsx" || t.value === "classnames"))) return [];
+  const { pairs } = structure(tokens);
+  const sections: CodeSection[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.string || (tok.value !== "clsx" && tok.value !== "classnames")) continue;
+    if ([".", "?."].includes(tokens[i - 1]?.value ?? "")) continue;
+    if (tokens[i + 1]?.value !== "(") continue;
+    const close = pairs.get(i + 1);
+    if (close === undefined) continue;
+    const start = tokens[i + 1].offset + 1;
+    const end = tokens[close].offset;
+    sections.push({ text: section.text.slice(start, end), offset: section.offset + start, template: true, boundClass: true });
+  }
+  return sections;
+}
+
 // Keep markup, style blocks and script source distinct. Vue directive arguments
 // are JavaScript even though the HTML attribute uses quotes; plain class values
 // and string contents are not module references.
@@ -349,6 +414,7 @@ function componentSections(text: string, language: string): CodeSection[] {
   let after = 0;
   let templateDepth = 0;
   const addInterpolations = (from: number, to: number) => {
+    if (language === ".html") return;
     const content = text.slice(from, to);
     const pattern = language === ".vue" ? /\{\{([\s\S]*?)\}\}/g : /\{([^{}]*)\}/g;
     for (const match of content.matchAll(pattern)) {
@@ -364,7 +430,7 @@ function componentSections(text: string, language: string): CodeSection[] {
       close.lastIndex = tags.lastIndex;
       const end = close.exec(text);
       if (!end) return sections;
-      if (name === "script") sections.push({ text: text.slice(after, end.index), offset: after });
+      if (name === "script" && language !== ".html") sections.push({ text: text.slice(after, end.index), offset: after });
       tags.lastIndex = after = close.lastIndex;
       continue;
     }
@@ -382,24 +448,71 @@ function componentSections(text: string, language: string): CodeSection[] {
       if (attr[4] || attr[5]) {
         // Do not mistake a quoted assignment within a Svelte expression or a
         // spread for the start of an HTML attribute.
-        braceTokens.lastIndex = attributes.lastIndex;
+        const openBrace = attributes.lastIndex;
+        braceTokens.lastIndex = openBrace;
         let depth = 1;
         let brace: RegExpExecArray | null;
         while ((brace = braceTokens.exec(attrs))) {
           if (brace[0] === "{") depth++;
           if (brace[0] === "}" && --depth === 0) break;
         }
+        const closeBrace = brace ? brace.index : attrs.length;
+        if (language === ".svelte") {
+          if (attr[1]?.startsWith("class:")) {
+            const cls = attr[1].slice("class:".length);
+            if (/^[A-Za-z0-9_-]+$/.test(cls)) {
+              sections.push({ text: cls, offset: attrsStart + attr.index + "class:".length, template: true, directiveClass: true });
+            }
+          } else if (attr[1] === "class" && attr[4]) {
+            sections.push({ text: attrs.slice(openBrace, closeBrace), offset: attrsStart + openBrace, template: true, boundClass: true });
+          }
+        }
         attributes.lastIndex = brace ? braceTokens.lastIndex : attrs.length;
         continue;
       }
       const source = attr[2] ?? attr[3];
-      if (source === undefined) continue;
+      if (source === undefined) {
+        if (language === ".svelte" && attr[1]?.startsWith("class:")) {
+          const cls = attr[1].slice("class:".length);
+          if (/^[A-Za-z0-9_-]+$/.test(cls)) {
+            sections.push({ text: cls, offset: attrsStart + attr.index + "class:".length, template: true, directiveClass: true });
+          }
+        }
+        continue;
+      }
       const open = attr[0].indexOf("=");
       const quote = attr[0].slice(open + 1).search(/["']/) + open + 1;
       const offset = attrsStart + attr.index + quote + 1;
-      if (attr[1] === "class" && (language === ".svelte" || templateDepth > 0)
-        && (language !== ".svelte" || !/[{}]/.test(source))) {
-        sections.push({ text: source, offset, template: true, staticClass: true });
+      if (attr[1] === "class" && (language === ".svelte" || language === ".html" || templateDepth > 0)) {
+        if (language === ".svelte" && /[{}]/.test(source)) {
+          let pos = 0;
+          let depth = 0;
+          let innerStart = 0;
+          braceTokens.lastIndex = 0;
+          let brace: RegExpExecArray | null;
+          while ((brace = braceTokens.exec(source))) {
+            if (brace[0] === "{") {
+              if (depth === 0) {
+                if (brace.index > pos) {
+                  sections.push({ text: source.slice(pos, brace.index), offset: offset + pos, template: true, directiveClass: true });
+                }
+                innerStart = brace.index + 1;
+              }
+              depth++;
+            } else if (brace[0] === "}" && depth > 0) {
+              depth--;
+              if (depth === 0) {
+                sections.push({ text: source.slice(innerStart, brace.index), offset: offset + innerStart, template: true, boundClass: true });
+                pos = brace.index + 1;
+              }
+            }
+          }
+          if (pos < source.length && depth === 0) {
+            sections.push({ text: source.slice(pos), offset: offset + pos, template: true, directiveClass: true });
+          }
+        } else {
+          sections.push({ text: source, offset, template: true, staticClass: true });
+        }
       } else if (language === ".vue" && /^[:@]|^v-/.test(attr[1])) {
         const boundClass = templateDepth > 0 && (attr[1] === ":class" || attr[1] === "v-bind:class");
         sections.push({ text: source, offset, template: true, boundClass: boundClass ? true : undefined });
@@ -410,32 +523,54 @@ function componentSections(text: string, language: string): CodeSection[] {
   return sections;
 }
 
-function* vueTemplateClasses(sections: readonly CodeSection[]): Generator<TemplateClassName> {
+function* templateClassesFromSections(sections: readonly CodeSection[]): Generator<TemplateClassName> {
   for (const section of sections) {
-    if (section.staticClass) yield* classNamesInValue(section.text, section.offset);
+    if (section.staticClass || section.directiveClass) yield* classNamesInValue(section.text, section.offset);
     if (section.boundClass) yield* classNamesInBoundExpression(section.text, section.offset);
   }
 }
 
+export function getTemplateClassAtOffset(text: string, extension: string, offset: number): string | null {
+  const sections = componentSections(text, extension);
+  for (const { className, start, end, inclusiveEnd } of templateClassesFromSections(sections)) {
+    if (offset >= start && (offset < end || (inclusiveEnd && offset === end))) return className;
+  }
+  return null;
+}
+
 export function readCssModuleReferences(
-  text: string, extension: string, accepts: (className: string) => boolean, includeLocalVueModule = false
+  text: string, extension: string, accepts: (className: string) => boolean, includeGlobalTemplates = false
 ) {
-  const component = extension === ".vue" || extension === ".svelte";
-  const sections = component ? componentSections(text, extension) : [{ text, offset: 0 }];
+  const markup = extension === ".vue" || extension === ".svelte" || extension === ".html";
+  const sections = markup ? componentSections(text, extension) : [{ text, offset: 0 }];
   const jsx = extension === ".tsx" || extension === ".jsx";
-  const imports = sections.filter(section => !section.template).flatMap(section => moduleImports(tokenize(section.text, jsx)));
+  const jsxSections: CodeSection[] = [];
+  const tokenized = sections
+    .filter(section => !section.staticClass && !section.directiveClass)
+    .map(section => ({
+      section,
+      tokens: tokenize(section.text, jsx, includeGlobalTemplates && jsx && !section.template ? jsxSections : undefined),
+    }));
+  const imports = tokenized
+    .filter(({ section }) => !section.template)
+    .flatMap(({ tokens }) => moduleImports(tokens));
   const names = new Set(imports.map(item => item.name));
-  if (includeLocalVueModule && extension === ".vue") names.add("$style");
-  const references = names.size === 0 ? [] : sections.flatMap(section =>
-    section.staticClass ? [] : referencesInSection(section, names, accepts, jsx));
+  if (includeGlobalTemplates && extension === ".vue") names.add("$style");
+  const references = names.size === 0 ? [] : tokenized.flatMap(({ section, tokens }) =>
+    referencesInSectionTokens(section, tokens, names, accepts));
   // Components without stylesheet imports can still use literal CSS class
   // names. An explicit import makes this a binding-based lookup.
-  const staticReferences = includeLocalVueModule || imports.length ? [] :
+  const staticReferences = includeGlobalTemplates || imports.length || (extension !== ".vue" && extension !== ".svelte") ? [] :
     sections.filter(section => section.staticClass).flatMap(section =>
       [...section.text.matchAll(/\S+/g)].filter(match => accepts(match[0]))
         .map(match => ({ className: match[0], offset: section.offset + match.index! })));
+  const templateSections = includeGlobalTemplates ? [
+    ...sections.filter(section => section.staticClass || section.boundClass || section.directiveClass),
+    ...jsxSections,
+    ...tokenized.filter(({ section }) => !section.boundClass).flatMap(({ section, tokens }) => helperCallClasses(section, tokens)),
+  ] : [];
   return {
     imports, references, staticReferences,
-    vueClasses: includeLocalVueModule && extension === ".vue" ? vueTemplateClasses(sections) : undefined,
+    templateClasses: includeGlobalTemplates ? templateClassesFromSections(templateSections) : undefined,
   };
 }

@@ -49,7 +49,7 @@ Add aliases in your workspace/user settings:
 
 ### Vite aliases in Sass imports
 
-For Sass `@use`, `@forward`, and `@import`, the extension reads the owning workspace folder's Vite config as text. It recognizes statically determined `resolve.alias` declarations, including literal absolute paths and supported config-relative Node path expressions. Explicit editor aliases and relative Sass paths take priority. The extension leaves config functions, imports, and plugins unevaluated.
+For Sass `@use`, `@forward`, and `@import`, the extension reads the owning workspace folder's Vite config as text. It recognizes statically determined `resolve.alias` declarations across ESM (`export default`) and CommonJS (`module.exports`), including literal absolute paths, immutable/single-use `const` bindings, `new URL(..., import.meta.url).pathname`, and supported config-relative Node path expressions. Explicit editor aliases and relative Sass paths take priority. The extension leaves config functions, imports, and plugins unevaluated.
 
 If Vite has no applicable alias, `@/…` uses the workspace's `src/…` and `@scss/…` uses `vendor/_assets/scss/…`. Use `scssAliasJump.aliases` when the target depends on dynamic config, a custom resolver, or earlier rules that could match the import.
 
@@ -174,11 +174,13 @@ Will find definitions in:
 ```
 
 Supports:
-- `class="..."`, `className="..."`
+- `class="..."`, `className="..."` (single-line and multiline across Vue, Svelte, HTML, and JSX/TSX)
 - `:class="..."`, `v-bind:class="..."`
   - Literal class keys in Vue object/array bindings, such as `:class="{ active: ok, 'is-open': open }"` and `:class="['foo', cond && 'bar']"`
   - Computed variable-only bindings such as `:class="computedClass"` and condition-only strings such as `state === 'enabled'` are ignored because no literal CSS class can be resolved from that token
-- `class:foo` (Svelte)
+- `class:foo`, `class={"foo"}`, and mixed `class="foo {cond ? 'bar' : ''}"` (Svelte)
+- `clsx(...)` / `classnames(...)` literal class arguments (TS/JS/JSX/Vue/Svelte)
+- External `.vue` `<style scoped>` and `.svelte` `<style>` selectors explicitly marked with `:global`
 - Multiple classes: `class="foo bar baz"` (click on specific class)
 
 

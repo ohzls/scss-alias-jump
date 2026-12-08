@@ -140,3 +140,53 @@ test('rejects misleading implementations, shadowed bindings and multiple possibl
   const nested = await parse(`${imports} export default defineConfig(() => { const unrelated = () => { return 1; }; ${body} });`);
   assert.equal(nested?.(sharedImport), app('../_assets/scss') + '/_base/__reset');
 });
+
+test('supports static CommonJS module.exports, require, immutable const bindings, and URL pathname', async () => {
+  const cjsObj = await parse(String.raw`
+    const path = require('path');
+    const { defineConfig } = require('vite');
+    const SHARED = path.resolve(__dirname, '../_assets/scss');
+    const aliases = { '@scss': SHARED, '@dup': SHARED };
+    module.exports = defineConfig({ resolve: { alias: aliases } });
+  `);
+  assert.equal(cjsObj?.(sharedImport), app('../_assets/scss') + '/_base/__reset');
+  assert.equal(cjsObj?.('@dup/a'), app('../_assets/scss') + '/a');
+
+  const cjsFactory = await parse(String.raw`
+    const { resolve } = require('node:path');
+    const cfg = () => {
+      const ALIAS = resolve(__dirname, 'styles');
+      const rules = [{ find: '@scss', replacement: ALIAS }];
+      return { resolve: { alias: rules } };
+    };
+    module.exports = cfg;
+  `);
+  assert.equal(cjsFactory?.(sharedImport), app('styles') + '/_base/__reset');
+
+  const urlPathname = await parse(String.raw`
+    export default {
+      resolve: {
+        alias: {
+          '@': new URL('./src', import.meta.url).pathname,
+          '@scss': new URL('../_assets/scss', import.meta.url).pathname,
+        },
+      },
+    };
+  `);
+  assert.equal(urlPathname?.('@/App.vue'), app('src') + '/App.vue');
+  assert.equal(urlPathname?.(sharedImport), app('../_assets/scss') + '/_base/__reset');
+});
+
+test('rejects mutated alias containers, multiple exports, mixed module forms, and shadowed require', async () => {
+  for (const code of [
+    "const aliases = [{ find: '@scss', replacement: '/a' }]; aliases.push({ find: '@scss', replacement: '/b' }); export default { resolve: { alias: aliases } };",
+    "const aliases = [{ find: '@scss', replacement: '/a' }]; function init() { aliases.push({ find: '@scss', replacement: '/b' }); } export default { resolve: { alias: aliases } };",
+    "let target = '/a'; target = '/b'; export default { resolve: { alias: { '@scss': target } } };",
+    "module.exports = { resolve: { alias: { '@scss': '/a' } } }; module.exports = { resolve: { alias: { '@scss': '/b' } } };",
+    "module.exports = { resolve: { alias: { '@scss': '/a' } } }; exports.extra = true;",
+    "export default { resolve: { alias: { '@scss': '/a' } } }; module.exports = { resolve: { alias: { '@scss': '/b' } } };",
+    "const require = () => ({ resolve: () => '/decoy' }); const path = require('node:path'); module.exports = { resolve: { alias: { '@scss': path.resolve(__dirname, 'styles') } } };",
+  ]) {
+    assert.equal((await parse(code))?.(sharedImport) ?? null, null, code);
+  }
+});
