@@ -104,7 +104,8 @@ export class ScssAliasDefinitionProvider implements vscode.DefinitionProvider {
               importPath,
               docFsPath,
               getAliases(document.uri),
-              document.uri
+              document.uri,
+              token
             );
             
             if (scssFilePath) {

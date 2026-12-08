@@ -5,7 +5,7 @@ import type * as t from "@babel/types";
 
 // Undefined is a proven non-match. Null means a possible match the static subset cannot resolve.
 export type ViteAliasLookup = (specifier: string) => string | null | undefined;
-type Binding = "path" | "url" | "vite" | "resolve" | "join" | "fileURLToPath" | "URL" | "defineConfig" | "posix";
+type Binding = "path" | "url" | "vite" | "resolve" | "join" | "dirname" | "fileURLToPath" | "URL" | "defineConfig" | "posix";
 type ConstEntry = { init: t.Node; singleUse: boolean };
 type Scope = {
   bindings: Map<string, Binding>;
@@ -194,29 +194,46 @@ function binding(node: t.Node | undefined, scope: Scope): Binding | undefined {
   if (node?.type !== "MemberExpression" || node.object.type !== "Identifier") return undefined;
   const owner = binding(node.object, scope);
   const key = keyName(node.property, node.computed);
-  if (owner === "path" && (key === "resolve" || key === "join")) return key;
+  if (owner === "path" && (key === "resolve" || key === "join" || key === "dirname")) return key;
   if (owner === "url" && (key === "URL" || key === "fileURLToPath")) return key;
   if (owner === "vite" && key === "defineConfig") return key;
   return undefined;
 }
 
 function isPosixNormalizer(node: t.Node | undefined, scope: Scope): boolean {
-  if (node?.type !== "ArrowFunctionExpression" || node.async || node.params.length !== 1) return false;
+  if ((node?.type !== "ArrowFunctionExpression" && (node?.type !== "FunctionExpression" || node.generator)) ||
+      node.async || node.params.length !== 1) return false;
   const param = node.params[0];
-  const body = unwrap(node.body);
-  if (param.type !== "Identifier" || param.name === "String" || body?.type !== "CallExpression" ||
-      body.arguments.length !== 2) return false;
+  if (param.type !== "Identifier") return false;
+  let rawBody = unwrap(node.body);
+  if (rawBody?.type === "BlockStatement") {
+    if (rawBody.body.length !== 1 || rawBody.body[0]?.type !== "ReturnStatement") return false;
+    rawBody = unwrap(rawBody.body[0].argument);
+  }
+  const body = rawBody;
+  if (body?.type !== "CallExpression" || body.arguments.length !== 2) return false;
   const callee = unwrap(body.callee);
-  if (!member(callee, "replace")) return false;
-  const call = unwrap(callee.object);
-  if (call?.type !== "CallExpression" || !globalName(unwrap(call.callee), "String", scope) ||
-      call.arguments.length !== 1) return false;
-  const input = unwrap(call.arguments[0]);
-  const pattern = unwrap(body.arguments[0]);
+  if (callee?.type !== "MemberExpression") return false;
+  const method = keyName(callee.property, callee.computed);
+  const targetReceiver = unwrap(callee.object);
+  if (method === "replace") {
+    const pattern = unwrap(body.arguments[0]);
+    if (pattern?.type !== "RegExpLiteral" || pattern.pattern !== "\\\\" || pattern.flags !== "g" ||
+        literal(body.arguments[1]) !== "/") return false;
+  } else if (method === "replaceAll") {
+    if (literal(body.arguments[0]) !== "\\" || literal(body.arguments[1]) !== "/") return false;
+  } else {
+    return false;
+  }
+  if (targetReceiver?.type === "Identifier" && targetReceiver.name === param.name) return true;
+  if (param.name === "String" || targetReceiver?.type !== "CallExpression" ||
+      !globalName(unwrap(targetReceiver.callee), "String", scope) || targetReceiver.arguments.length !== 1) {
+    return false;
+  }
+  const input = unwrap(targetReceiver.arguments[0]);
+  if (input?.type === "Identifier" && input.name === param.name) return true;
   return input?.type === "LogicalExpression" && input.operator === "||" &&
-    input.left.type === "Identifier" && input.left.name === param.name && literal(input.right) === "" &&
-    pattern?.type === "RegExpLiteral" && pattern.pattern === "\\\\" && pattern.flags === "g" &&
-    literal(body.arguments[1]) === "/";
+    input.left.type === "Identifier" && input.left.name === param.name && literal(input.right) === "";
 }
 
 function moduleKind(source: string | undefined): "path" | "url" | "vite" | undefined {
@@ -225,7 +242,7 @@ function moduleKind(source: string | undefined): "path" | "url" | "vite" | undef
 }
 
 function memberBinding(kind: "path" | "url" | "vite", key: string | undefined): Binding | undefined {
-  if (kind === "path" && (key === "resolve" || key === "join")) return key;
+  if (kind === "path" && (key === "resolve" || key === "join" || key === "dirname")) return key;
   if (kind === "url" && (key === "fileURLToPath" || key === "URL")) return key;
   if (kind === "vite" && key === "defineConfig") return key;
   return undefined;
@@ -429,23 +446,37 @@ function replacement(node: t.Node | undefined | null, scope: Scope, configPath: 
   if (expr?.type !== "CallExpression") return null;
   const kind = binding(unwrap(expr.callee), scope);
   const first = unwrap(expr.arguments[0]);
-  if ((kind === "resolve" || kind === "join") && globalName(first, "__dirname", scope)) {
+  if (kind === "dirname" && expr.arguments.length === 1) {
+    const inner = replacement(first, scope, configPath, depth + 1);
+    return inner !== null && path.isAbsolute(inner) ? path.dirname(inner) : null;
+  }
+  if ((kind === "resolve" || kind === "join") && expr.arguments.length >= 1) {
+    let base: string | null = null;
+    if (globalName(first, "__dirname", scope)) {
+      base = path.dirname(configPath);
+    } else {
+      const resolvedFirst = replacement(first, scope, configPath, depth + 1);
+      if (resolvedFirst !== null && path.isAbsolute(resolvedFirst)) base = resolvedFirst;
+    }
+    if (base === null) return null;
     const parts = expr.arguments.slice(1).map(arg => staticString(arg, scope, depth + 1));
     if (parts.some(part => part === undefined)) return null;
-    return path[kind](path.dirname(configPath), ...(parts as string[]));
+    return path[kind](base, ...(parts as string[]));
   }
   if (kind === "posix" && expr.arguments.length === 1) {
     return replacement(first, scope, configPath, depth + 1)?.replace(/\\/g, "/") ?? null;
   }
-  if (kind === "fileURLToPath" && expr.arguments.length === 1 && first?.type === "NewExpression" &&
-      first.arguments.length === 2 && configUrl(unwrap(first.arguments[1]))) {
-    const ctor = unwrap(first.callee);
-    const urlPath = staticString(first.arguments[0], scope, depth + 1);
-    if (urlPath !== undefined && (binding(ctor, scope) === "URL" || globalName(ctor, "URL", scope))) {
-      try {
-        return fileURLToPath(new URL(urlPath, pathToFileURL(configPath)));
-      } catch {
-        return null;
+  if (kind === "fileURLToPath" && expr.arguments.length === 1) {
+    if (configUrl(first)) return configPath;
+    if (first?.type === "NewExpression" && first.arguments.length === 2 && configUrl(unwrap(first.arguments[1]))) {
+      const ctor = unwrap(first.callee);
+      const urlPath = staticString(first.arguments[0], scope, depth + 1);
+      if (urlPath !== undefined && (binding(ctor, scope) === "URL" || globalName(ctor, "URL", scope))) {
+        try {
+          return fileURLToPath(new URL(urlPath, pathToFileURL(configPath)));
+        } catch {
+          return null;
+        }
       }
     }
   }
@@ -514,12 +545,51 @@ function hasCustomResolver(node: t.Node | undefined | null, scope: Scope): boole
   return expr?.type !== "NullLiteral" && !globalName(expr, "undefined", scope);
 }
 
+function objectEntriesAliasSpread(node: t.Node | undefined, scope: Scope): t.ObjectExpression | undefined {
+  if (node?.type !== "CallExpression" || node.arguments.length !== 1) return undefined;
+  const mapCallee = unwrap(node.callee);
+  if (!member(mapCallee, "map")) return undefined;
+  const entriesCall = unwrap(mapCallee.object);
+  if (entriesCall?.type !== "CallExpression" || entriesCall.arguments.length !== 1) return undefined;
+  const entriesCallee = unwrap(entriesCall.callee);
+  if (!member(entriesCallee, "entries") || !globalName(unwrap(entriesCallee.object), "Object", scope)) return undefined;
+  const obj = derefContainer(entriesCall.arguments[0], scope);
+  if (obj?.type !== "ObjectExpression") return undefined;
+  const fn = unwrap(node.arguments[0]);
+  if ((fn?.type !== "ArrowFunctionExpression" && (fn?.type !== "FunctionExpression" || fn.generator)) ||
+      fn.async || fn.params.length !== 1) return undefined;
+  const param = fn.params[0];
+  if (param.type !== "ArrayPattern" || param.elements.length !== 2) return undefined;
+  const [firstEl, secondEl] = param.elements;
+  if (firstEl?.type !== "Identifier" || secondEl?.type !== "Identifier" || firstEl.name === secondEl.name) return undefined;
+  let body = unwrap(fn.body);
+  if (body?.type === "BlockStatement") {
+    if (body.body.length !== 1 || body.body[0]?.type !== "ReturnStatement") return undefined;
+    body = unwrap(body.body[0].argument);
+  }
+  if (body?.type !== "ObjectExpression" || body.properties.length !== 2) return undefined;
+  let findVar: string | undefined;
+  let replVar: string | undefined;
+  for (const prop of body.properties) {
+    if (prop.type !== "ObjectProperty" || prop.computed || isProtoSetter(prop)) return undefined;
+    const key = keyName(prop.key, prop.computed);
+    const val = unwrap(prop.value);
+    if (val?.type !== "Identifier") return undefined;
+    if (key === "find") findVar = val.name;
+    else if (key === "replacement") replVar = val.name;
+    else return undefined;
+  }
+  return findVar === firstEl.name && replVar === secondEl.name ? obj : undefined;
+}
+
 function arrayRule(node: t.Node | null, scope: Scope, configPath: string, depth: number): ViteAliasLookup {
   if (depth >= MAX_EXPRESSION_DEPTH) return blocked;
   const entry = derefContainer(node, scope);
   if (entry?.type === "SpreadElement") {
     const spread = derefContainer(entry.argument, scope);
     if (spread?.type === "ArrayExpression") return arrayAliases(spread, scope, configPath, depth + 1);
+    const entriesObj = objectEntriesAliasSpread(spread, scope);
+    if (entriesObj) return objectAliases(entriesObj, scope, configPath) ?? blocked;
     if (spread?.type === "ConditionalExpression") {
       const yes = derefContainer(spread.consequent, scope);
       const no = derefContainer(spread.alternate, scope);

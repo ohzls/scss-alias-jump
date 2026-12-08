@@ -1,6 +1,6 @@
 import * as path from "path";
 import * as vscode from "vscode";
-import { resolveAliasToAbsolute } from "./aliasResolve";
+import { resolveSassAliasToAbsolute } from "./aliasResolve";
 import type { AliasMap } from "./settings";
 import { splitLines } from "./strings";
 
@@ -75,10 +75,13 @@ export async function resolveCssModulePath(
   importPath: string,
   fromFilePath: string,
   aliases: AliasMap = {},
-  uriForWorkspace: vscode.Uri = vscode.Uri.file(fromFilePath)
+  uriForWorkspace: vscode.Uri = vscode.Uri.file(fromFilePath),
+  token?: vscode.CancellationToken
 ): Promise<string | null> {
+  if (token?.isCancellationRequested) return null;
   const fromDir = path.dirname(fromFilePath);
-  const aliasResolved = resolveAliasToAbsolute(importPath, fromFilePath, aliases, uriForWorkspace);
+  const aliasResolved = await resolveSassAliasToAbsolute(importPath, fromFilePath, aliases, uriForWorkspace, token);
+  if (token?.isCancellationRequested) return null;
   const basePath = aliasResolved ?? path.resolve(fromDir, importPath);
   
   // If import path already has extension, try it directly

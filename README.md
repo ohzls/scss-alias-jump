@@ -49,7 +49,7 @@ Add aliases in your workspace/user settings:
 
 ### Vite aliases in Sass imports
 
-For Sass `@use`, `@forward`, and `@import`, the extension walks upward from the document's directory to the owning workspace folder (never above it) and reads the nearest enclosing `vite.config.{js,mjs,ts,cjs,mts,cts}` as text. It recognizes statically determined `resolve.alias` declarations across ESM (`export default`) and CommonJS (`module.exports`), including literal absolute paths, immutable/single-use `const` bindings, `new URL(..., import.meta.url).pathname`, and supported config-relative Node path expressions. Explicit editor aliases and relative/root Sass paths take priority. The extension leaves config functions, imports, and plugins unevaluated.
+For Sass `@use`, `@forward`, `@import` and CSS Module alias imports, the extension walks upward from the document's directory to the owning workspace folder (never above it) and reads the nearest enclosing `vite.config.{js,mjs,ts,cjs,mts,cts}` as text. It recognizes statically determined `resolve.alias` declarations across ESM (`export default`) and CommonJS (`module.exports`), including literal absolute paths, immutable `const` path bases, `path.dirname(fileURLToPath(import.meta.url))`, `new URL(..., import.meta.url).pathname`, common POSIX path normalizers, `...Object.entries({ ... }).map(([find, replacement]) => ({ find, replacement }))`, and supported config-relative Node path expressions. Explicit editor aliases and relative/root Sass paths take priority. The extension leaves config functions, imports, and plugins unevaluated.
 
 If the nearest enclosing Vite config is unreadable, oversize, unsupported, or indeterminate for the import, lookup stops and returns no result without walking up to a parent Vite config or falling back to defaults. If that nearest Vite config is valid and has no matching alias, `@/…` uses `src/…` and `@scss/…` uses `vendor/_assets/scss/…` under that Vite config's directory (or under the owning workspace folder when no Vite config exists in scope). Use `scssAliasJump.aliases` when the target depends on dynamic config, a custom resolver, or earlier rules that could match the import.
 
@@ -145,7 +145,7 @@ import layout from '@/AppLayout.module.scss'
 **Supports:**
 - Import namespaces: `styles.foo`, `layout.foo`, `appLayout.foo`, etc.
 - Import patterns: `import styles from './X.module.scss'` or `import styles from './X.module'`
-- Alias CSS Module imports such as `import layout from '@/AppLayout.module.scss'`
+- Alias CSS Module imports such as `import layout from '@/AppLayout.module.scss'` (including nested Vite config `resolve.alias` resolution)
 - SCSS interpolation: `#{$variable}` in selectors
 - Nested selectors: `#{$aux} { &Menu { ... } }` → `auxMenu`
 

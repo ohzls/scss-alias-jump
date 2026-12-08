@@ -190,3 +190,74 @@ test('rejects mutated alias containers, multiple exports, mixed module forms, an
     assert.equal((await parse(code))?.(sharedImport) ?? null, null, code);
   }
 });
+
+test('supports posix normalizer variants, dirname(fileURLToPath), reused const bases, and Object.entries().map spread', async () => {
+  const nlrcAndPredictourist = await parse(String.raw`
+    import { defineConfig } from 'vite';
+    import path from 'path';
+    const toPosixA = (p: string) => p.replace(/\\/g, '/');
+    const toPosixB = (p) => p.replace(/\\/g, '/');
+    const toPosixC = (p) => String(p).replace(/\\/g, '/');
+    const toPosixD = (p) => p.replaceAll('\\', '/');
+    const toPosixE = (p) => { return p.replace(/\\/g, '/'); };
+    export default defineConfig(() => ({
+      resolve: {
+        alias: [
+          { find: /^katex$/, replacement: '/vendor/katex.min.js' },
+          { find: '@', replacement: toPosixA(path.resolve(__dirname, './src')) },
+          { find: '@scss', replacement: toPosixB(path.resolve(__dirname, './vendor/_assets/scss')) },
+          { find: '@c', replacement: toPosixC(path.resolve(__dirname, './c')) },
+          { find: '@d', replacement: toPosixD(path.resolve(__dirname, './d')) },
+          { find: '@e', replacement: toPosixE(path.resolve(__dirname, './e')) },
+        ],
+      },
+    }));
+  `);
+  assert.equal(nlrcAndPredictourist?.('@/AppLayout.module.scss'), app('src') + '/AppLayout.module.scss');
+  assert.equal(nlrcAndPredictourist?.(sharedImport), app('vendor/_assets/scss') + '/_base/__reset');
+  assert.equal(nlrcAndPredictourist?.('@c/x'), app('c') + '/x');
+  assert.equal(nlrcAndPredictourist?.('@d/x'), app('d') + '/x');
+  assert.equal(nlrcAndPredictourist?.('@e/x'), app('e') + '/x');
+  assert.equal(nlrcAndPredictourist?.('katex'), '/vendor/katex.min.js');
+
+  const sharedConstAndEntries = await parse(String.raw`
+    import path from 'node:path';
+    import { fileURLToPath } from 'node:url';
+    import { defineConfig } from 'vite';
+    const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    const assetsRoot = path.resolve(__dirname, '../_assets');
+    export default defineConfig({
+      server: { fs: { allow: [assetsRoot] } },
+      resolve: {
+        alias: [
+          { find: /^three$/, replacement: path.resolve(__dirname, 'three.js') },
+          ...Object.entries({
+            '@': path.resolve(__dirname, './src'),
+            '@scss': path.join(assetsRoot, 'scss'),
+            '@ui': path.join(assetsRoot, 'ui'),
+          }).map(([find, replacement]) => ({ find, replacement })),
+        ],
+      },
+    });
+  `);
+  assert.equal(sharedConstAndEntries?.('@/App.svelte'), app('src') + '/App.svelte');
+  assert.equal(sharedConstAndEntries?.(sharedImport), app('../_assets/scss') + '/_base/__reset');
+  assert.equal(sharedConstAndEntries?.('@ui/Button'), app('../_assets/ui') + '/Button');
+  assert.equal(sharedConstAndEntries?.('three'), app('three.js'));
+});
+
+test('rejects relative path bases, mutated shared consts, shadowed globals, and non-identity Object.entries mappers', async () => {
+  const imports = "import path from 'node:path'; import { fileURLToPath } from 'node:url';";
+  for (const code of [
+    `${imports} export default { resolve: { alias: { '@scss': path.resolve('styles') } } };`,
+    `${imports} const d = path.dirname('relative/file'); export default { resolve: { alias: { '@scss': path.resolve(d, 'styles') } } };`,
+    `${imports} let root = path.resolve(__dirname, '../_assets'); root = '/other'; export default { resolve: { alias: { '@scss': path.join(root, 'scss') } } };`,
+    `${imports} const Object = { entries: () => [] }; export default { resolve: { alias: [...Object.entries({ '@scss': '/a' }).map(([find, replacement]) => ({ find, replacement }))] } };`,
+    `${imports} export default { resolve: { alias: [...Object.entries({ '@scss': '/a' }).map(([k, v]) => ({ find: k, replacement: v + '/x' }))] } };`,
+    `${imports} export default { resolve: { alias: [...Object.entries({ '@scss': '/a' }).map(([k, v]) => ({ find: v, replacement: k }))] } };`,
+    `${imports} export default { resolve: { alias: [...Object.entries({ '@scss': '/a' }).map(([k, v]) => ({ find: k, replacement: v, customResolver: null }))] } };`,
+    `${imports} const toPosix = (p) => { const String = v => v + '/bad'; return String(p).replace(/\\\\/g, '/'); }; export default { resolve: { alias: { '@scss': toPosix(path.resolve(__dirname, 'styles')) } } };`,
+  ]) {
+    assert.equal((await parse(code))?.(sharedImport) ?? null, null, code);
+  }
+});

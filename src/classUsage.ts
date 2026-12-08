@@ -86,7 +86,7 @@ async function moduleUsages(
   for (const binding of imports) {
     if (!referenced.has(binding.name)) continue;
     throwIfCancellationRequested(token);
-    const resolved = await resolveCssModulePath(binding.path, file.fsPath, aliases, file);
+    const resolved = await resolveCssModulePath(binding.path, file.fsPath, aliases, file, token);
     if (resolved && path.normalize(resolved) === path.normalize(moduleUri.fsPath)) names.add(binding.name);
   }
 

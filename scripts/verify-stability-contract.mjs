@@ -271,7 +271,7 @@ async function verifyCssModuleNamespaceResolution() {
       fs: {
         async stat(uri) {
           if (uri.fsPath === targetPath) return { type: 1, size: 10 };
-          throw new Error(`not found: ${uri.fsPath}`);
+          throw Object.assign(new Error(`not found: ${uri.fsPath}`), { code: 'FileNotFound' });
         },
       },
     },
@@ -285,6 +285,9 @@ async function verifyCssModuleNamespaceResolution() {
     };
     delete require.cache[require.resolve(cursorTokensPath)];
     delete require.cache[require.resolve(cssModulesPath)];
+    for (const modulePath of ['aliasResolve.js', 'viteWorkspaceAliases.js']) {
+      delete require.cache[require.resolve(path.join(root, 'dist', modulePath))];
+    }
     const { getCssModuleClassUnderCursor } = require(cursorTokensPath);
     const { findCssModuleImport, findCssModuleImportVars, resolveCssModulePath } = require(cssModulesPath);
     const source = "import layout from '@/AppLayout.module.scss'\nconst className = layout.pageInner";
@@ -526,7 +529,7 @@ check('CSS Module cursor parser is namespace-generic and import-var gated', curs
 
 const cssModules = read('src/cssModules.ts');
 check('CSS Module helper exposes imported namespace collection', cssModules.includes('findCssModuleImportVars'));
-check('CSS Module path resolver uses alias resolution', cssModules.includes('resolveAliasToAbsolute'));
+check('CSS Module path resolver uses alias resolution', cssModules.includes('resolveSassAliasToAbsolute'));
 
 const definitionProvider = read('src/providers/definitionProvider.ts');
 check('definition provider passes imported CSS Module namespaces into cursor parser', definitionProvider.includes('findCssModuleImportVars') && definitionProvider.includes('getCssModuleClassUnderCursor(document, position, cssModuleImportVars)'));

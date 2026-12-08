@@ -10,10 +10,13 @@ const uri = fsPath => ({ fsPath, scheme: 'file', toString: () => pathToFileURL(f
 const require = createRequire(import.meta.url);
 const Module = require('node:module');
 const baseLoad = Module._load;
-let files, aliases, onStat;
+let files, aliases, onStat, workspaceFolders;
+const FileType = { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 };
 const vscode = {
+  FileType,
   Uri: { file: uri },
   Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
+  RelativePattern: class { constructor(base, pattern) { Object.assign(this, { base, pattern }); } },
   CancellationError: class extends Error {},
   CancellationTokenSource: class {
     token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
@@ -21,6 +24,7 @@ const vscode = {
     dispose() {}
   },
   workspace: {
+    get workspaceFolders() { return workspaceFolders; },
     getWorkspaceFolder: () => undefined,
     findFiles: async () => files,
     getConfiguration: (_, consumer) => ({ get: key => key === 'scssAliasJump.aliases' ? aliases.get(consumer?.fsPath) : undefined }),
@@ -28,15 +32,18 @@ const vscode = {
       readFile: file => readFile(file.fsPath),
       async stat(file) {
         await onStat?.(file.fsPath);
-        return stat(file.fsPath);
+        const s = await stat(file.fsPath);
+        return Object.assign(s, { type: s.isDirectory() ? FileType.Directory : FileType.File });
       },
     },
   },
 };
-let findClassUsages, clearClassUsageCache;
+let findClassUsages, clearClassUsageCache, resolveCssModulePath, clearWorkspaceViteAliasCache;
 try {
   Module._load = (name, ...args) => name === 'vscode' ? vscode : baseLoad.call(Module, name, ...args);
   ({ findClassUsages, clearClassUsageCache } = require(join(resolve(process.env.SCSS_ALIAS_JUMP_TEST_DIST ?? 'dist'), 'classUsage.js')));
+  ({ resolveCssModulePath } = require(join(resolve(process.env.SCSS_ALIAS_JUMP_TEST_DIST ?? 'dist'), 'cssModules.js')));
+  ({ clearWorkspaceViteAliasCache } = require(join(resolve(process.env.SCSS_ALIAS_JUMP_TEST_DIST ?? 'dist'), 'viteWorkspaceAliases.js')));
 } finally {
   Module._load = baseLoad;
 }
@@ -242,4 +249,42 @@ test('prefers explicitly imported module references on the same tag as static at
   assert.deepEqual(await positions('title', paths['Panel.module.scss']), [
     [paths['Component.vue'].fsPath, 2, line.indexOf('live.title') + 5],
   ]);
+});
+
+test('resolves nested monorepo CSS Module aliases forward and reverse under parent workspace root', async t => {
+  const paths = await fixture(t, {
+    'nlrc/vite.config.ts': [
+      "import { defineConfig } from 'vite';",
+      "import path from 'path';",
+      "const toPosixPath = (p: string) => p.replace(/\\\\/g, '/');",
+      'export default defineConfig({',
+      '  resolve: {',
+      '    alias: [',
+      "      { find: /^katex$/, replacement: toPosixPath(path.resolve(__dirname, './vendor/katex.js')) },",
+      "      { find: '@', replacement: toPosixPath(path.resolve(__dirname, './src')) },",
+      '    ],',
+      '  },',
+      '});',
+    ].join('\n'),
+    'nlrc/src/AppLayout.module.scss': '.pageInner { color: red; }\n',
+    'nlrc/src/App.tsx': [
+      "import layout from '@/AppLayout.module.scss';",
+      'export const view = <main className={layout.pageInner} />;',
+    ].join('\n'),
+  });
+  const rootDir = dirname(dirname(dirname(paths['nlrc/src/App.tsx'].fsPath)));
+  workspaceFolders = [{ name: 'projects', uri: uri(rootDir) }];
+  clearWorkspaceViteAliasCache();
+  try {
+    const appPath = paths['nlrc/src/App.tsx'].fsPath;
+    const modulePath = paths['nlrc/src/AppLayout.module.scss'].fsPath;
+    const resolved = await resolveCssModulePath('@/AppLayout.module.scss', appPath, {}, paths['nlrc/src/App.tsx']);
+    assert.equal(resolved, modulePath);
+    assert.deepEqual(await positions('pageInner', paths['nlrc/src/AppLayout.module.scss']), [
+      [appPath, 1, 'export const view = <main className={layout.'.length],
+    ]);
+  } finally {
+    workspaceFolders = undefined;
+    clearWorkspaceViteAliasCache();
+  }
 });
