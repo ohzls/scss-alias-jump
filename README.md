@@ -49,9 +49,9 @@ Add aliases in your workspace/user settings:
 
 ### Vite aliases in Sass imports
 
-For Sass `@use`, `@forward`, and `@import`, the extension reads the owning workspace folder's Vite config as text. It recognizes statically determined `resolve.alias` declarations across ESM (`export default`) and CommonJS (`module.exports`), including literal absolute paths, immutable/single-use `const` bindings, `new URL(..., import.meta.url).pathname`, and supported config-relative Node path expressions. Explicit editor aliases and relative Sass paths take priority. The extension leaves config functions, imports, and plugins unevaluated.
+For Sass `@use`, `@forward`, and `@import`, the extension walks upward from the document's directory to the owning workspace folder (never above it) and reads the nearest enclosing `vite.config.{js,mjs,ts,cjs,mts,cts}` as text. It recognizes statically determined `resolve.alias` declarations across ESM (`export default`) and CommonJS (`module.exports`), including literal absolute paths, immutable/single-use `const` bindings, `new URL(..., import.meta.url).pathname`, and supported config-relative Node path expressions. Explicit editor aliases and relative/root Sass paths take priority. The extension leaves config functions, imports, and plugins unevaluated.
 
-If Vite has no applicable alias, `@/…` uses the workspace's `src/…` and `@scss/…` uses `vendor/_assets/scss/…`. Use `scssAliasJump.aliases` when the target depends on dynamic config, a custom resolver, or earlier rules that could match the import.
+If the nearest enclosing Vite config is unreadable, oversize, unsupported, or indeterminate for the import, lookup stops and returns no result without walking up to a parent Vite config or falling back to defaults. If that nearest Vite config is valid and has no matching alias, `@/…` uses `src/…` and `@scss/…` uses `vendor/_assets/scss/…` under that Vite config's directory (or under the owning workspace folder when no Vite config exists in scope). Use `scssAliasJump.aliases` when the target depends on dynamic config, a custom resolver, or earlier rules that could match the import.
 
 ### `@extend %...` (placeholder) jump
 
@@ -98,7 +98,7 @@ Workspace scans used by hover, template class jumps, CSS Modules reverse jumps, 
 
 ### How it resolves paths
 
-Given an absolute base path (after alias/relative expansion) it tries common Sass resolution candidates. Explicit aliases win, including aliases that name another workspace folder. Each folder can set its own aliases in a multi-root workspace. Without a matching alias, `@/…` resolves to `src/…` and `@scss/…` resolves to `vendor/_assets/scss/…` in the current document's workspace folder.
+Given an absolute base path (after alias/relative expansion) it tries common Sass resolution candidates. Explicit aliases win, including aliases that name another workspace folder. Each folder can set its own aliases in a multi-root workspace. Without a matching alias, `@/…` resolves to `src/…` and `@scss/…` resolves to `vendor/_assets/scss/…` in the nearest valid enclosing Vite config directory (or the current document's workspace folder when no Vite config exists in scope).
 
 An explicit Sass or CSS extension selects that file or an underscore-prefixed partial with the same extension. When the extension is omitted, lookup tries direct files first, then partials, then directory indexes.
 

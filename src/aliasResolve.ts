@@ -1,24 +1,19 @@
 import * as path from "path";
 import * as vscode from "vscode";
 import type { AliasMap } from "./settings";
-import { resolveWorkspaceViteAlias } from "./viteWorkspaceAliases";
-
-function toFsPath(p: string) {
-  return p.replace(/\\/g, "/");
-}
+import { isPathInsideOrEqual, normalizeFsPath, resolveWorkspaceViteAlias } from "./viteWorkspaceAliases";
 
 function pickWorkspaceFolderForDocPath(docFsPath: string): string | null {
   const folders = vscode.workspace.workspaceFolders ?? [];
-  if (folders.length === 0) return null;
-  const doc = toFsPath(docFsPath);
+  if (folders.length === 0 || !docFsPath || !path.isAbsolute(docFsPath)) return null;
   let best: string | null = null;
   let bestLen = -1;
   for (const f of folders) {
-    const fp = toFsPath(f.uri.fsPath);
-    if (doc === fp || doc.startsWith(fp + "/")) {
-      if (fp.length > bestLen) {
+    if (isPathInsideOrEqual(docFsPath, f.uri.fsPath)) {
+      const normLen = normalizeFsPath(f.uri.fsPath).length;
+      if (normLen > bestLen) {
         best = f.uri.fsPath;
-        bestLen = fp.length;
+        bestLen = normLen;
       }
     }
   }
@@ -151,6 +146,15 @@ export async function resolveSassAliasToAbsolute(
     return resolveDefaultPath(p, docFsPath, wsFsPath);
   }
 
-  const inferred = await resolveWorkspaceViteAlias(owningFolder, p, token);
-  return inferred === undefined ? resolveDefaultPath(p, docFsPath, wsFsPath) : inferred;
+  const inferred = await resolveWorkspaceViteAlias(owningFolder, docFsPath, p, token);
+  switch (inferred.kind) {
+    case "matched":
+      return inferred.target;
+    case "indeterminate":
+      return null;
+    case "no-match":
+      return resolveDefaultPath(p, docFsPath, inferred.configDir);
+    case "no-config":
+      return resolveDefaultPath(p, docFsPath, wsFsPath);
+  }
 }
