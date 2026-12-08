@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-08
+
+### Fixed
+- Discover the nearest enclosing `vite.config.{js,mjs,ts,cjs,mts,cts}` upward from the document directory up to the owning workspace folder so Sass `@use`/`@forward`/`@import` aliases resolve in nested monorepo workspaces without manual `scssAliasJump.aliases`.
+- Keep workspace boundary isolation, invalid/indeterminate child-config blocking, bounded LRU directory caching, retry-bounded cache generation checks, and config save/create/delete/rename invalidation intact.
+
 ## [0.3.10] - 2026-12-08
 
 ### Added
