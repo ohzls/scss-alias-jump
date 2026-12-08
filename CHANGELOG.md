@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-08
+
 ### Added
 - Support static CommonJS (`module.exports`, `require`), immutable/single-use `const` bindings, and `new URL(..., import.meta.url).pathname` in Vite `resolve.alias` config parsing.
 - Resolve explicit `:global` selectors inside external `.vue` `<style scoped>` and `.svelte` `<style>` blocks during template class navigation.
