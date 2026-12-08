@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { getAliases } from "./settings";
 import { getDocFsPath } from "./docPath";
-import { resolveAliasToAbsolute } from "./aliasResolve";
+import { resolveSassAliasToAbsolute } from "./aliasResolve";
 import { resolveSassPathCached } from "./sassResolve";
 import { readTextFile } from "./fsText";
 import { stripComments } from "./textScan";
@@ -17,7 +17,7 @@ export async function resolveSassModuleFromUse(
   const aliases = getAliases(fromDoc.uri);
   const docFsPath = getDocFsPath(fromDoc);
   if (!docFsPath) return null;
-  const abs = resolveAliasToAbsolute(importPath, docFsPath, aliases, fromDoc.uri);
+  const abs = await resolveSassAliasToAbsolute(importPath, docFsPath, aliases, fromDoc.uri, token);
   if (!abs) return null;
   throwIfCancellationRequested(token);
   const resolved = await resolveSassPathCached(abs);
@@ -63,7 +63,7 @@ export async function findVariableDefinitionInModule(
     while ((m = forwardRe.exec(line))) {
       const importPath = m[2];
       const aliases = getAliases(moduleUri);
-      const abs = resolveAliasToAbsolute(importPath, moduleUri.fsPath, aliases, moduleUri);
+      const abs = await resolveSassAliasToAbsolute(importPath, moduleUri.fsPath, aliases, moduleUri, token);
       if (!abs) continue;
       throwIfCancellationRequested(token);
       const resolved = await resolveSassPathCached(abs);

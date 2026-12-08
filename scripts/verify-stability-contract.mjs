@@ -188,7 +188,7 @@ async function verifyDocumentLinkBasenameTarget() {
       fs: {
         async stat(uri) {
           if (uri.fsPath === targetPath) return { type: 1, size: 10 };
-          throw new Error(`not found: ${uri.fsPath}`);
+          throw Object.assign(new Error(`not found: ${uri.fsPath}`), { code: 'FileNotFound' });
         },
       },
     },
@@ -201,6 +201,10 @@ async function verifyDocumentLinkBasenameTarget() {
       return originalLoad.call(this, request, parent, isMain);
     };
     delete require.cache[require.resolve(distPath)];
+    // These modules were loaded by an earlier check with a different VS Code fixture.
+    for (const modulePath of ['aliasResolve.js', 'viteWorkspaceAliases.js']) {
+      delete require.cache[require.resolve(path.join(root, 'dist', modulePath))];
+    }
     const { ScssAliasDocumentLinkProvider } = require(distPath);
     const doc = {
       uri: { fsPath: docPath, scheme: 'file', toString: () => `file://${docPath}` },

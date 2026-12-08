@@ -5,6 +5,7 @@ import { debug, info } from "./output";
 import { clearSassResolveCache } from "./sassResolve";
 import { clearWorkspaceScanState, getWorkspaceScanStateStats } from "./scan";
 import { getCacheAutoClearIntervalMs } from "./settings";
+import { clearWorkspaceViteAliasCache } from "./viteWorkspaceAliases";
 
 function isSupportedStyleDocument(document: vscode.TextDocument | undefined): boolean {
   if (!document) return false;
@@ -17,6 +18,7 @@ export function clearScssAliasJumpCaches(
   options: { resetScanState?: boolean; scanMinAgeMs?: number } = {}
 ): { sass: number; classUsages: number; extendRefs: number; inFlight: number; queued: number } {
   const sass = clearSassResolveCache();
+  if (reason === "manual-command") clearWorkspaceViteAliasCache();
   const classUsages = clearClassUsageCache();
   const extendRefs = clearExtendRefsCache();
   const scans =

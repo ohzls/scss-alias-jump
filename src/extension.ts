@@ -12,6 +12,7 @@ import { ScssAliasDocumentLinkProvider } from "./providers/documentLinkProvider"
 import { ScssAliasHoverProvider } from "./providers/hoverProvider";
 import { registerAutomaticCacheReset } from "./cacheReset";
 import { registerSassResolveCacheInvalidation } from "./sassResolve";
+import { registerViteAliasCacheInvalidation } from "./viteWorkspaceAliases";
 
 export function activate(context: vscode.ExtensionContext) {
   const out = vscode.window.createOutputChannel(OUTPUT_CHANNEL_NAME);
@@ -34,6 +35,7 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   registerSassResolveCacheInvalidation(context, out);
+  registerViteAliasCacheInvalidation(context);
   registerAutomaticCacheReset(context, out);
   registerCommands(context, out);
 

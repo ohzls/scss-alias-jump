@@ -39,13 +39,19 @@ Add aliases in your workspace/user settings:
 
 **Configuration options:**
 
-- **`scssAliasJump.aliases`**: Map import aliases to absolute paths. Supports VS Code variables like `${workspaceFolder}` or `${workspaceFolder:folderName}` for multi-root workspaces. If no explicit alias matches, `@/…` falls back to `${workspaceFolder}/src/…`, and `@scss/…` falls back to `${workspaceFolder}/vendor/_assets/scss/…` for the current document's workspace folder.
+- **`scssAliasJump.aliases`**: Map import aliases to absolute paths. Supports VS Code variables like `${workspaceFolder}` and `${workspaceFolder:folderName}` for multi-root workspaces. Explicit aliases have priority.
 - **`scssAliasJump.debugLogging`**: Enable verbose debug logging to Output panel (default: `false`).
 - **`scssAliasJump.hoverWorkspaceScan`**: Enable workspace-wide scans for hover features (class usages / `@extend` references). **Default: `true`**. Disable if experiencing delays in very large projects.
 - **`scssAliasJump.scanExclude`**: Additional generated-folder globs to skip during workspace scans. Defaults include `.svelte-kit`, `.next`, `dist-public`, `.turbo`, and `.cache`.
 - **`scssAliasJump.scanMaxFileSizeKB`**: Maximum file size read during workspace scans. Larger files are skipped to keep hover/definition responsive. **Default: `1024`**.
 - **`scssAliasJump.scanMaxFiles`**: Maximum candidate files considered per workspace scan before post-filtering/result limits. **Default: `2000`**.
 - **`scssAliasJump.cacheAutoClearIntervalMs`**: Periodically clears internal path/scan caches so stale or stuck state self-heals. Set to `0` to disable periodic clearing. **Default: `30000`**.
+
+### Vite aliases in Sass imports
+
+For Sass `@use`, `@forward`, and `@import`, the extension reads the owning workspace folder's Vite config as text. It recognizes statically determined `resolve.alias` declarations, including literal absolute paths and supported config-relative Node path expressions. Explicit editor aliases and relative Sass paths take priority. The extension leaves config functions, imports, and plugins unevaluated.
+
+If Vite has no applicable alias, `@/…` uses the workspace's `src/…` and `@scss/…` uses `vendor/_assets/scss/…`. Use `scssAliasJump.aliases` when the target depends on dynamic config, a custom resolver, or earlier rules that could match the import.
 
 ### `@extend %...` (placeholder) jump
 

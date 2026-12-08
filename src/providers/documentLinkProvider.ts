@@ -3,7 +3,7 @@ import * as vscode from "vscode";
 import { getAliases, isDebugLoggingEnabled } from "../settings";
 import { getDocFsPath } from "../docPath";
 import { resolveSassPathCached } from "../sassResolve";
-import { resolveAliasToAbsolute } from "../aliasResolve";
+import { resolveSassAliasToAbsolute } from "../aliasResolve";
 import { debug as dbg } from "../output";
 import { styleLanguage, styleRegions } from "../styleSelectors";
 
@@ -166,7 +166,7 @@ export class ScssAliasDocumentLinkProvider implements vscode.DocumentLinkProvide
     // Resolve targets in parallel to avoid cancellation/timeouts on large Vue files.
     const resolvedItems = await this.mapLimit(matches, 8, async (it) => {
       if (token.isCancellationRequested) return null;
-      const abs = resolveAliasToAbsolute(it.importPath, docFsPath, aliases, document.uri);
+      const abs = await resolveSassAliasToAbsolute(it.importPath, docFsPath, aliases, document.uri, token);
       if (!abs) return null;
       const resolved = await resolveSassPathCached(abs);
       if (!resolved) return null;

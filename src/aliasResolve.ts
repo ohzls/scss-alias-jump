@@ -1,6 +1,7 @@
 import * as path from "path";
 import * as vscode from "vscode";
 import type { AliasMap } from "./settings";
+import { resolveWorkspaceViteAlias } from "./viteWorkspaceAliases";
 
 function toFsPath(p: string) {
   return p.replace(/\\/g, "/");
@@ -60,19 +61,12 @@ export function expandVarsWithDocWorkspace(
   });
 }
 
-export function resolveAliasToAbsolute(
-  importPath: string,
-  docFsPath: string,
+function resolveConfiguredAlias(
+  p: string,
   aliases: AliasMap,
-  uriForWorkspace: vscode.Uri
+  uriForWorkspace: vscode.Uri,
+  wsFsPath: string | null
 ): string | null {
-  const p = importPath.trim();
-
-  const wsFsPath =
-    pickWorkspaceFolderForDocPath(docFsPath) ??
-    getWorkspaceFolderFsPathFor(uriForWorkspace) ??
-    vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-
   const keys = Object.keys(aliases).sort((a, b) => b.length - a.length);
   for (const key of keys) {
     const variants = key.endsWith("/") ? [key, key.slice(0, -1)] : [key];
@@ -85,7 +79,7 @@ export function resolveAliasToAbsolute(
       }
     }
     if (matched) {
-      const targetRoot = expandVarsWithDocWorkspace(aliases[key], uriForWorkspace, wsFsPath ?? null);
+      const targetRoot = expandVarsWithDocWorkspace(aliases[key], uriForWorkspace, wsFsPath);
       const rest =
         p === matched
           ? ""
@@ -96,7 +90,10 @@ export function resolveAliasToAbsolute(
       return path.resolve(targetRoot, rest);
     }
   }
+  return null;
+}
 
+function resolveDefaultPath(p: string, docFsPath: string, wsFsPath: string | null): string | null {
   // Common frontend convention: @/ points at the current workspace src folder.
   // Keep explicit scssAliasJump.aliases authoritative; this fallback only runs
   // when no configured alias matched above.
@@ -122,4 +119,38 @@ export function resolveAliasToAbsolute(
   }
 
   return null;
+}
+
+export function resolveAliasToAbsolute(
+  importPath: string,
+  docFsPath: string,
+  aliases: AliasMap,
+  uriForWorkspace: vscode.Uri
+): string | null {
+  const p = importPath.trim();
+  const wsFsPath = pickWorkspaceFolderForDocPath(docFsPath) ?? getWorkspaceFolderFsPathFor(uriForWorkspace);
+  return resolveConfiguredAlias(p, aliases, uriForWorkspace, wsFsPath) ?? resolveDefaultPath(p, docFsPath, wsFsPath);
+}
+
+export async function resolveSassAliasToAbsolute(
+  importPath: string,
+  docFsPath: string,
+  aliases: AliasMap,
+  uriForWorkspace: vscode.Uri,
+  token?: vscode.CancellationToken
+): Promise<string | null> {
+  const p = importPath.trim();
+  if (!p) return null;
+  const owningFolder = pickWorkspaceFolderForDocPath(docFsPath);
+  const wsFsPath = owningFolder ?? getWorkspaceFolderFsPathFor(uriForWorkspace);
+  const configured = resolveConfiguredAlias(p, aliases, uriForWorkspace, wsFsPath);
+  if (configured !== null) return configured;
+
+  // Local Sass paths keep their existing resolution, including a missing target.
+  if (!owningFolder || p.startsWith(".") || p.startsWith("/") || /^[a-z][a-z\d+.-]*:/i.test(p)) {
+    return resolveDefaultPath(p, docFsPath, wsFsPath);
+  }
+
+  const inferred = await resolveWorkspaceViteAlias(owningFolder, p, token);
+  return inferred === undefined ? resolveDefaultPath(p, docFsPath, wsFsPath) : inferred;
 }

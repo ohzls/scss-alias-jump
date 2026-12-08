@@ -16,7 +16,7 @@ import { clearScssAliasJumpCaches } from "./cacheReset";
 import { getAliases } from "./settings";
 import { getDocFsPath } from "./docPath";
 import { resolveSassPathCached } from "./sassResolve";
-import { resolveAliasToAbsolute } from "./aliasResolve";
+import { resolveSassAliasToAbsolute } from "./aliasResolve";
 import {
   getAmpSegmentUnderCursor,
   getImportPathUnderCursorOnLine,
@@ -288,7 +288,7 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
             const importPath = m[3];
             n++;
             info(out, `[scan-use] line=${lineNo + 1} path="${importPath}"`);
-            const abs = resolveAliasToAbsolute(importPath, docFsPath, aliases, doc.uri);
+            const abs = await resolveSassAliasToAbsolute(importPath, docFsPath, aliases, doc.uri);
             if (!abs) {
               info(out, `[scan-miss] @use "${importPath}" (no alias/relative match)`);
               continue;
@@ -364,7 +364,7 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
         }
 
         const aliases = getAliases(doc.uri);
-        const abs = resolveAliasToAbsolute(hit.importPath, docFsPath, aliases, doc.uri);
+        const abs = await resolveSassAliasToAbsolute(hit.importPath, docFsPath, aliases, doc.uri);
         if (!abs) {
           info(out, `[miss] @use "${hit.importPath}" (no alias/relative match)`);
           vscode.window.showWarningMessage(
@@ -464,14 +464,14 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
             `[debug-click] cursor-in-range: ${pos.character >= hit.startIdx && pos.character <= hit.endIdx}`
           );
           if (docFsPath) {
-            const abs = resolveAliasToAbsolute(hit.importPath, docFsPath, aliases, doc.uri);
-            info(out, `[debug-click] resolveAliasToAbsolute -> ${abs ?? "null"}`);
+            const abs = await resolveSassAliasToAbsolute(hit.importPath, docFsPath, aliases, doc.uri);
+            info(out, `[debug-click] resolveSassAliasToAbsolute -> ${abs ?? "null"}`);
             if (abs) {
               const resolved = await resolveSassPathCached(abs);
               info(out, `[debug-click] resolveSassPathCached("${abs}") -> ${resolved ?? "null"}`);
             }
           } else {
-            info(out, `[debug-click] skip resolveAliasToAbsolute: docFsPath is null`);
+            info(out, `[debug-click] skip resolveSassAliasToAbsolute: docFsPath is null`);
           }
         } else {
           info(out, `[debug-click] no import path found on line`);

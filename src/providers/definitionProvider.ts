@@ -3,7 +3,7 @@ import { EXTEND_PLACEHOLDER_RE, SEARCH_TIMEOUT_MS } from "../constants";
 import { getAliases, isDebugLoggingEnabled } from "../settings";
 import { getDocFsPath } from "../docPath";
 import { resolveSassPathCached } from "../sassResolve";
-import { resolveAliasToAbsolute } from "../aliasResolve";
+import { resolveSassAliasToAbsolute } from "../aliasResolve";
 import {
   getImportPathUnderCursorOnLine,
   getNamespacedVarRefUnderCursor,
@@ -284,7 +284,7 @@ export class ScssAliasDefinitionProvider implements vscode.DefinitionProvider {
     }
 
     const aliases = getAliases(document.uri);
-    const abs = resolveAliasToAbsolute(importPath, docFsPath, aliases, document.uri);
+    const abs = await resolveSassAliasToAbsolute(importPath, docFsPath, aliases, document.uri, token);
     if (!abs) {
       if (debug) dbg(this.out, `[miss] @use "${importPath}" (no alias/relative match)`, document.uri);
       return null;
