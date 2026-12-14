@@ -6,7 +6,7 @@ VS Code extension that enables Cmd/Ctrl+Click (Go to Definition) for SCSS/Sass `
 
 ### Features
 
-- **`@use`/`@forward`/`@import` path jump**: Cmd/Ctrl+Click on import paths with alias prefixes
+- **`@use`/`@forward`/`@import` path jump**: Cmd/Ctrl+Click or press F12 on a quoted path, including paths on the next line and each path in a Sass `@import` list. Comments and string examples are ignored.
 - **`@extend %placeholder` jump**: Jump to placeholder definitions, including nested structures
 - **Bidirectional CSS Modules jump**:
   - React/TypeScript → SCSS: `styles.fileItem` / `layout.pageInner` → `.fileItem` / `.pageInner` definition

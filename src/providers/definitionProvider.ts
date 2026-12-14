@@ -1,11 +1,11 @@
 import * as vscode from "vscode";
 import { EXTEND_PLACEHOLDER_RE, SEARCH_TIMEOUT_MS } from "../constants";
 import { getAliases, isDebugLoggingEnabled } from "../settings";
+import { importAtCursor } from "../sassImports";
 import { getDocFsPath } from "../docPath";
 import { resolveSassPathCached } from "../sassResolve";
 import { resolveSassAliasToAbsolute } from "../aliasResolve";
 import {
-  getImportPathUnderCursorOnLine,
   getNamespacedVarRefUnderCursor,
   parseUseNamespaceMap,
   getCssClassUnderCursor,
@@ -276,7 +276,7 @@ export class ScssAliasDefinitionProvider implements vscode.DefinitionProvider {
 
     // 2) @use/@forward/@import path jump
     if (token.isCancellationRequested) return null;
-    const span = getImportPathUnderCursorOnLine(line, position.character);
+    const span = importAtCursor(document, docFsPath, position, token);
     if (!span) return null;
     const { importPath, startIdx, endIdx } = span;
 

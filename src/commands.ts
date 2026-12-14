@@ -10,7 +10,6 @@ import {
   OPEN_LOCATION_CMD,
   SHOW_CLASS_USAGES_CMD,
   SHOW_PLACEHOLDER_EXTENDS_CMD,
-  USE_FORWARD_IMPORT_RE,
 } from "./constants";
 import { clearScssAliasJumpCaches } from "./cacheReset";
 import { getAliases } from "./settings";
@@ -19,7 +18,6 @@ import { resolveSassPathCached } from "./sassResolve";
 import { resolveSassAliasToAbsolute } from "./aliasResolve";
 import {
   getAmpSegmentUnderCursor,
-  getImportPathUnderCursorOnLine,
   getNamespacedVarRefUnderCursor,
   getPlaceholderNameUnderCursor,
 } from "./cursorTokens";
@@ -30,7 +28,8 @@ import { styleClassAtCursor, styleLanguage } from "./styleSelectors";
 import { info } from "./output";
 import { ScssAliasDocumentLinkProvider } from "./providers/documentLinkProvider";
 import { ScssAliasDefinitionProvider } from "./providers/definitionProvider";
-import { splitLines, formatFileLocation } from "./strings";
+import { documentImports, importAtCursor } from "./sassImports";
+import { formatFileLocation } from "./strings";
 import { isCancellationError } from "./scan";
 
 async function runCancellableCommandScan<T>(
@@ -276,33 +275,27 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
         }
 
         const aliases = getAliases(doc.uri);
-        const lines = splitLines(doc.getText());
         let n = 0;
         info(out, `[scan] from=${docFsPath} uri=${doc.uri.scheme}`);
 
-        for (let lineNo = 0; lineNo < lines.length; lineNo++) {
-          const line = lines[lineNo] ?? "";
-          USE_FORWARD_IMPORT_RE.lastIndex = 0;
-          let m: RegExpExecArray | null;
-          while ((m = USE_FORWARD_IMPORT_RE.exec(line))) {
-            const importPath = m[3];
-            n++;
-            info(out, `[scan-use] line=${lineNo + 1} path="${importPath}"`);
-            const abs = await resolveSassAliasToAbsolute(importPath, docFsPath, aliases, doc.uri);
-            if (!abs) {
-              info(out, `[scan-miss] @use "${importPath}" (no alias/relative match)`);
-              continue;
-            }
-            const resolved = await resolveSassPathCached(abs);
-            if (!resolved) {
-              info(
-                out,
-                `[scan-miss] @use "${importPath}" -> ${abs} (no candidate file found)`
-              );
-              continue;
-            }
-            info(out, `[scan-hit] @use "${importPath}" -> ${resolved}`);
+        for (const { importPath, start } of documentImports(doc, docFsPath)) {
+          const lineNo = doc.positionAt(start).line;
+          n++;
+          info(out, `[scan-use] line=${lineNo + 1} path="${importPath}"`);
+          const abs = await resolveSassAliasToAbsolute(importPath, docFsPath, aliases, doc.uri);
+          if (!abs) {
+            info(out, `[scan-miss] @use "${importPath}" (no alias/relative match)`);
+            continue;
           }
+          const resolved = await resolveSassPathCached(abs);
+          if (!resolved) {
+            info(
+              out,
+              `[scan-miss] @use "${importPath}" -> ${abs} (no candidate file found)`
+            );
+            continue;
+          }
+          info(out, `[scan-hit] @use "${importPath}" -> ${resolved}`);
         }
 
         if (n === 0) {
@@ -342,8 +335,7 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
         }
 
         const pos = editor.selection.active;
-        const line = doc.lineAt(pos.line).text;
-        const hit = getImportPathUnderCursorOnLine(line, pos.character);
+        const hit = importAtCursor(doc, docFsPath, pos);
         if (!hit) {
           vscode.window.showInformationMessage(
             "SCSS Alias Jump: 커서가 @use/@forward/@import 경로 위에 있지 않아요."
@@ -440,19 +432,15 @@ export function registerCommands(context: vscode.ExtensionContext, out: vscode.O
         const aliasKeys = Object.keys(aliases).sort();
         info(out, `[debug-click] aliases keys: ${aliasKeys.length > 0 ? aliasKeys.join(", ") : "(none)"}`);
 
-        const hitUnderCursor = getImportPathUnderCursorOnLine(line, pos.character);
+        const hitUnderCursor = docFsPath ? importAtCursor(doc, docFsPath, pos) : null;
         const scanLineForFirstImport = () => {
-          USE_FORWARD_IMPORT_RE.lastIndex = 0;
-          const m = USE_FORWARD_IMPORT_RE.exec(line);
-          if (!m) return null;
-          const full = m[0];
-          const importPath = m[3];
-          const q = m[2];
-          const q1 = m.index + full.indexOf(q);
-          const q2 = m.index + full.lastIndexOf(q);
-          const startIdx = q1 >= 0 ? q1 + 1 : m.index + full.indexOf(importPath);
-          const endIdx = q2 >= 0 ? q2 : m.index + full.indexOf(importPath) + importPath.length;
-          return { importPath, startIdx, endIdx };
+          if (!docFsPath) return null;
+          for (const { importPath, start, end } of documentImports(doc, docFsPath)) {
+            const at = doc.positionAt(start);
+            if (at.line > pos.line) break;
+            if (at.line === pos.line) return { importPath, startIdx: at.character, endIdx: doc.positionAt(end).character };
+          }
+          return null;
         };
 
         const hit = hitUnderCursor ?? scanLineForFirstImport();

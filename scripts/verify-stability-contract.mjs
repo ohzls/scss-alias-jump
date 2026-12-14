@@ -178,6 +178,7 @@ async function verifyDocumentLinkBasenameTarget() {
     Position,
     Range,
     DocumentLink,
+    FileType: { File: 1, Directory: 2 },
     Uri: { file: (fsPath) => ({ fsPath, toString: () => `file://${fsPath}` }) },
     workspace: {
       workspaceFolders: [folder],

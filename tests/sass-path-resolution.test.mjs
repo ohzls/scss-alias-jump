@@ -114,6 +114,16 @@ it('falls back from an explicit file only to the partial with the same suffix', 
   assert.equal(await resolvePath(join(root, 'only')), join(root, 'only.scss'));
 });
 
+it('skips directories at extensionless file, partial and index candidates', async t => {
+  const root = await fixture(t, [
+    ['theme.scss/keep', ''], ['_theme.scss', ''], ['_only.sass/keep', ''],
+    ['folder/index.scss/keep', ''], ['folder/_index.scss', ''],
+  ]);
+  assert.equal(await resolvePath(join(root, 'theme')), join(root, '_theme.scss'));
+  assert.equal(await resolvePath(join(root, 'only')), null);
+  assert.equal(await resolvePath(join(root, 'folder')), join(root, 'folder', '_index.scss'));
+});
+
 it('skips a directory at the explicit Sass path and selects its file partial', async t => {
   const root = await fixture(t, [['theme.sass/keep.txt', ''], ['_theme.sass', '']]);
 

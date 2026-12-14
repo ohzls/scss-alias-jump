@@ -5,78 +5,7 @@ import { getDocFsPath } from "../docPath";
 import { resolveSassPathCached } from "../sassResolve";
 import { resolveSassAliasToAbsolute } from "../aliasResolve";
 import { debug as dbg } from "../output";
-import { styleLanguage, styleRegions } from "../styleSelectors";
-
-type ImportReference = { importPath: string; start: number; end: number };
-
-function quotedEnd(text: string, start: number): number {
-  for (let i = start + 1; i < text.length; i++) {
-    if (text[i] === "\\") i++;
-    else if (text[i] === text[start]) return i;
-  }
-  return text.length;
-}
-
-function lineEnd(text: string, start: number): number {
-  const end = text.indexOf("\n", start);
-  return end < 0 ? text.length : end;
-}
-
-function indentedCommentEnd(text: string, start: number, block: boolean): number {
-  const lineStart = start === 0 ? 0 : text.lastIndexOf("\n", start - 1) + 1;
-  const indent = /^[ \t]*/.exec(text.slice(lineStart, start))![0].length;
-  for (let pos = start; pos < text.length;) {
-    const end = lineEnd(text, pos);
-    const line = text.slice(pos, end);
-    if (pos !== start && line.trim() && /^[ \t]*/.exec(line)![0].length <= indent) return pos;
-    const close = block ? line.indexOf("*/") : -1;
-    if (close >= 0) return pos + close + 2;
-    pos = end + 1;
-  }
-  return text.length;
-}
-
-function collectImports(text: string, language: string, token: vscode.CancellationToken): ImportReference[] {
-  const matches: ImportReference[] = [];
-  const directive = /@(?:use|forward|import)\s+(['"])/y;
-  for (let i = 0; i < text.length && !token.isCancellationRequested;) {
-    const char = text[i];
-    if (char === "\\") {
-      i += 2;
-      continue;
-    }
-    const block = char === "/" && text[i + 1] === "*";
-    const silent = language !== "css" && char === "/" && text[i + 1] === "/";
-    if (block || silent) {
-      if (language === "sass") {
-        i = indentedCommentEnd(text, i, block);
-      } else if (block) {
-        const close = text.indexOf("*/", i + 2);
-        i = close < 0 ? text.length : close + 2;
-      } else {
-        i = lineEnd(text, i) + 1;
-      }
-    } else if (char === "'" || char === '"') {
-      i = quotedEnd(text, i) + 1;
-    } else if (char === "@") {
-      directive.lastIndex = i;
-      if (!directive.test(text)) {
-        i++;
-        continue;
-      }
-      const start = directive.lastIndex;
-      const end = quotedEnd(text, start - 1);
-      const importPath = text.slice(start, end);
-      if (end < text.length && importPath && !importPath.startsWith("sass:")) {
-        matches.push({ importPath, start, end });
-      }
-      i = end + 1;
-    } else {
-      i++;
-    }
-  }
-  return matches;
-}
+import { documentImports } from "../sassImports";
 
 export class ScssAliasDocumentLinkProvider implements vscode.DocumentLinkProvider {
   constructor(private out: vscode.OutputChannel) {}
@@ -150,15 +79,8 @@ export class ScssAliasDocumentLinkProvider implements vscode.DocumentLinkProvide
     }
 
     const aliases = getAliases(document.uri);
-    const text = document.getText();
-    const matches: ImportReference[] = [];
-    for (const region of styleRegions(text, styleLanguage(document.languageId, docFsPath))) {
-      if (token.isCancellationRequested) break;
-      const offset = document.offsetAt(new vscode.Position(region.line, region.column));
-      for (const match of collectImports(region.text, region.language, token)) {
-        matches.push({ ...match, start: offset + match.start, end: offset + match.end });
-      }
-    }
+    const matches = Array.from(documentImports(document, docFsPath, token))
+      .filter(it => !it.importPath.startsWith("sass:"));
 
     const seen = new Set<string>();
     const links: vscode.DocumentLink[] = [];

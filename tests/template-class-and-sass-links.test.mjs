@@ -142,6 +142,18 @@ async function links(doc, token = { isCancellationRequested: false }) {
   return result.map(link => ({ target: link.target.fsPath, span: [link.range.start, link.range.end] }));
 }
 
+it('links each quoted Sass import across comments and lines, without extending @use or media queries', async t => {
+  const root = setup(t, ['a', 'b', 'c', 'd', 'fake']);
+  const text = [
+    '<style lang="scss">🐬 @import "@/styles/a", /* gap */ "@/styles/b", // next',
+    "  '@/styles/c'; @use '@/styles/d', '@/styles/fake';",
+    '@import "sass:math" screen, "@/styles/fake";</style>',
+  ].join('\r\n');
+  const doc = document(text, 'vue', file(join(root, 'src', 'entry.vue')));
+  assert.deepEqual(await links(doc), ['a', 'b', 'c', 'd'].flatMap(name => expectedLink(doc, root, '@/styles/' + name)));
+  assert.ok(lookedUpPaths.every(p => !p.includes('fake')));
+});
+
 it('A8 links only the active import immediately after a multiline block comment', async t => {
   const root = setup(t, ['ghost', 'live', 'unclosed']);
   const text = "/* note\n @use '@/styles/ghost';\n*/ @use '@/styles/live';\n/*\n @use '@/styles/unclosed';";

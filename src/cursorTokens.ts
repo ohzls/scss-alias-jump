@@ -1,6 +1,6 @@
 import * as path from "path";
 import * as vscode from "vscode";
-import { USE_FORWARD_IMPORT_RE } from "./constants";
+import { importAtOffset, scanImports } from "./sassImports";
 import { ensureNoExt } from "./sassResolve";
 import { splitLines } from "./strings";
 import { firstNonCommentIdx } from "./textScan";
@@ -109,26 +109,7 @@ export function getImportPathUnderCursorOnLine(
   line: string,
   positionCh: number
 ): { importPath: string; startIdx: number; endIdx: number } | null {
-  const commentIdx = firstNonCommentIdx(line);
-  if (positionCh >= commentIdx) return null;
-
-  const searchableLine = line.slice(0, commentIdx);
-  USE_FORWARD_IMPORT_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = USE_FORWARD_IMPORT_RE.exec(searchableLine))) {
-    const full = match[0];
-    const importPath = match[3];
-    const q = match[2];
-    const q1 = match.index + full.indexOf(q);
-    const q2 = match.index + full.lastIndexOf(q);
-    // Prefer linking/selecting just the path inside quotes to avoid overlapping generic link providers.
-    const startIdx = q1 >= 0 ? q1 + 1 : match.index + full.indexOf(importPath);
-    const endIdx = q2 >= 0 ? q2 : match.index + full.indexOf(importPath) + importPath.length;
-    if (positionCh >= startIdx && positionCh <= endIdx) {
-      return { importPath, startIdx, endIdx }; // endIdx is exclusive for vscode.Range
-    }
-  }
-  return null;
+  return importAtOffset(scanImports(line, "scss"), positionCh);
 }
 
 export function deriveDefaultNamespace(importPath: string) {

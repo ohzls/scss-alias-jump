@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.13] - 2026-12-15
+
+### Fixed
+- Follow each quoted path in a comma-separated Sass `@import` list.
+- Keep Go to Definition and Open Import aligned with document links when the path is on the next line. Ignore directives inside comments and strings.
+- Skip directories named like stylesheets when resolving extensionless paths, including partials and index files.
+
 ## [0.3.12] - 2026-12-08
 
 ### Fixed

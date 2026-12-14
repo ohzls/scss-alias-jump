@@ -1,11 +1,10 @@
 import * as vscode from "vscode";
 
 // Keep in sync with package.json version for debugging.
-export const EXT_VERSION = "0.3.12";
+export const EXT_VERSION = "0.3.13";
 
 export const OUTPUT_CHANNEL_NAME = "SCSS Alias Jump";
 
-export const USE_FORWARD_IMPORT_RE = /@(use|forward|import)\s+(['"])([^'"]+)\2/g;
 export const EXTEND_PLACEHOLDER_RE = /@extend\s+%([A-Za-z0-9_-]+)\b/g;
 
 // Common SCSS patterns

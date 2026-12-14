@@ -6,10 +6,10 @@ const POSITIVE_CACHE_TTL_MS = 60_000;
 const NEGATIVE_CACHE_TTL_MS = 1_500;
 const SASS_EXTENSION_RE = /\.(scss|sass|css)$/i;
 
-async function fileExists(fsPath: string, requiredType?: vscode.FileType): Promise<boolean> {
+async function fileExists(fsPath: string): Promise<boolean> {
   try {
     const stat = await vscode.workspace.fs.stat(vscode.Uri.file(fsPath));
-    return requiredType === undefined || (stat.type & requiredType) !== 0;
+    return (stat.type & vscode.FileType.File) !== 0;
   } catch {
     return false;
   }
@@ -24,11 +24,10 @@ async function resolveSassPath(requestPath: string): Promise<string | null> {
   const name = path.basename(requestPath);
 
   if (SASS_EXTENSION_RE.test(requestPath)) {
-    const fileType = vscode.FileType.File;
-    if (await fileExists(requestPath, fileType)) return requestPath;
+    if (await fileExists(requestPath)) return requestPath;
     if (name.startsWith("_")) return null;
     const partial = path.join(dir, "_" + name);
-    return (await fileExists(partial, fileType)) ? partial : null;
+    return (await fileExists(partial)) ? partial : null;
   }
 
   const candidates: string[] = [

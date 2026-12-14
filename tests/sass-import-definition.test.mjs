@@ -50,7 +50,8 @@ const probe = String.raw`
   const document = {
     uri: file(join(root, 'src', 'navigation.scss')),
     languageId: 'scss',
-    lineAt: () => ({ text: line }),
+    lineAt: n => ({ text: line.split(/\r?\n/)[n] }),
+    offsetAt: pos => line.split('\n').slice(0, pos.line).reduce((sum, s) => sum + s.length + 1, pos.character),
     getText: () => line,
     getWordRangeAtPosition: () => null,
   };
@@ -58,9 +59,10 @@ const probe = String.raw`
 
   async function run() {
     const results = [];
-    for (const character of columns) {
-      writeSync(1, 'entered ' + character + '\n');
-      const result = await provider.provideDefinition(document, { line: 0, character }, token);
+    for (const offset of columns) {
+      writeSync(1, 'entered ' + offset + '\n');
+      const prefix = line.slice(0, offset).split('\n');
+      const result = await provider.provideDefinition(document, { line: prefix.length - 1, character: prefix.at(-1).length }, token);
       results.push(result);
     }
     process.stdout.write(JSON.stringify(results));
@@ -109,6 +111,32 @@ function assertImportLink(root, result, line, name) {
     end: { line: 0, character: start + 2 + name.length },
   });
 }
+
+it('resolves each comma-separated Sass import to its own origin and target', t => {
+  const text = "@import '@/first', \"@/second\";";
+  const { root, destinations } = runProbe(t, text, [text.indexOf('second'), text.indexOf('first')]);
+  assertImportLink(root, destinations[0], text, 'second');
+  assertImportLink(root, destinations[1], text, 'first');
+});
+
+for (const directive of ['@use', '@forward', '@import']) {
+  it('keeps the definition range on the path line after ' + directive, t => {
+    const text = directive + "\r\n  '@/first';";
+    const { root, destinations } = runProbe(t, text, [text.indexOf('first')]);
+    const link = destinations[0]?.[0];
+    assert.equal(link?.targetUri.fsPath, join(root, 'src', 'first.scss'));
+    assert.deepEqual(link.originSelectionRange, {
+      start: { line: 1, character: 3 }, end: { line: 1, character: 10 },
+    });
+  });
+}
+
+it('skips import examples in block comments and strings and resumes after them', t => {
+  const text = "/*\n@use '@/commented';\n*/ .a { content: \"@import '@/first'\"; } @use '@/second';";
+  const { root, destinations } = runProbe(t, text, ['commented', 'first', 'second'].map(s => text.indexOf(s)));
+  assert.deepEqual(destinations.slice(0, 2), [null, null]);
+  assert.equal(destinations[2]?.[0]?.targetUri.fsPath, join(root, 'src', 'second.scss'));
+});
 
 for (const outsideToken of ['@use', 'as theme']) {
   it('returns no definition with the cursor on ' + outsideToken + ' outside the import path', t => {
