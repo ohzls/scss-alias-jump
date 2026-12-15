@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.14] - 2026-12-15
+
+### Fixed
+- Cmd/Ctrl-click on a static SCSS module member in TSX opens the selector directly, even when TypeScript also offers a generic type declaration. Local selectors take precedence over those in directly imported SCSS files.
+- Resolve `@extend %placeholder` definitions across transitive `@use`, `@forward`, `@import`, `meta.load-css`, and `@mixin`/`@include` contract chains (including aliased external directories), while ignoring comments, strings, and unquoted `url(...)` values.
+- Infer mixin-expanded placeholder names on `&...` declaration hover and include `.svelte` and `.vue` `<style lang="scss|sass">` blocks when scanning `@extend` usages.
+
 ## [0.3.13] - 2026-12-15
 
 ### Fixed

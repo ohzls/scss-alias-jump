@@ -1,8 +1,10 @@
 import * as vscode from "vscode";
 import { readTextFile } from "./fsText";
-import { braceDelta, stripComments, pruneStack } from "./textScan";
-import { escapeRegExp, splitLines } from "./strings";
 import { CACHE_TTL_MS, MAX_SEARCH_RESULTS, SCAN_LINE_CANCELLATION_INTERVAL } from "./constants";
+import { getScanMaxFileSizeBytes } from "./settings";
+import { styleLanguage } from "./styleSelectors";
+import { scanExtendUsagesInDocument } from "./placeholderSyntax";
+import { normalizeFsPath } from "./viteWorkspaceAliases";
 import {
   findWorkspaceFiles,
   runDedupedCancellableScan,
@@ -28,13 +30,18 @@ export function clearExtendRefsCache(): number {
   return size;
 }
 
-function pickContainer(stack: Array<{ text: string; depth: number; line: number }>) {
-  for (let i = stack.length - 1; i >= 0; i--) {
-    const t = stack[i]?.text?.trim() ?? "";
-    if (t.length === 0) continue;
-    if (!t.startsWith("@")) return stack[i];
+function findOpenDocumentText(uri: vscode.Uri): string | null | undefined {
+  const targetNorm = normalizeFsPath(uri.fsPath);
+  for (const doc of vscode.workspace.textDocuments ?? []) {
+    if (doc.uri.scheme !== "file") continue;
+    if (normalizeFsPath(doc.uri.fsPath) !== targetNorm) continue;
+    const text = doc.getText();
+    if (Buffer.byteLength(text, "utf8") <= getScanMaxFileSizeBytes(uri)) {
+      return text;
+    }
+    return null;
   }
-  return stack.length > 0 ? stack[stack.length - 1] : null;
+  return undefined;
 }
 
 function scanExtendRefsInText(
@@ -43,48 +50,16 @@ function scanExtendRefsInText(
   placeholderName: string,
   token?: vscode.CancellationToken
 ): ExtendRef[] {
-  const refs: ExtendRef[] = [];
-  const re = new RegExp(`@extend\\s+%${escapeRegExp(placeholderName)}(?![A-Za-z0-9_-])`, "g");
-  const tokenText = `%${placeholderName}`;
-
-  let depth = 0;
-  const stack: Array<{ text: string; depth: number; line: number }> = [];
-
-  const lines = splitLines(text);
-  for (let i = 0; i < lines.length; i++) {
-    if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-    const lineRaw = lines[i] ?? "";
-    const line = stripComments(lineRaw);
-    const depthBefore = depth;
-
-    if (line.includes("@extend") && line.includes(tokenText)) {
-      re.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(line))) {
-        const container = pickContainer(stack);
-        refs.push({
-          uri,
-          pos: new vscode.Position(i, m.index),
-          containerText: container?.text ?? null,
-          containerLine: container?.line ?? null,
-        });
-      }
-    }
-
-    const braceIdx = line.indexOf("{");
-    if (braceIdx >= 0) {
-      const sel = line.slice(0, braceIdx).trim();
-      if (sel.length > 0) {
-        stack.push({ text: sel, depth: depthBefore + 1, line: i });
-      }
-    }
-
-    depth += braceDelta(lineRaw);
-    pruneStack(stack, depth);
-    if (refs.length >= MAX_SEARCH_RESULTS) break;
-  }
-
-  return refs;
+  const checkCancel = () => {
+    throwIfCancellationRequested(token);
+  };
+  const matches = scanExtendUsagesInDocument(text, styleLanguage("", uri.fsPath), placeholderName, checkCancel);
+  return matches.slice(0, MAX_SEARCH_RESULTS).map((occ) => ({
+    uri,
+    pos: new vscode.Position(occ.line, occ.startCh),
+    containerText: occ.containerText,
+    containerLine: occ.containerLine,
+  }));
 }
 
 export async function findExtendReferences(
@@ -98,12 +73,13 @@ export async function findExtendReferences(
 
   return runDedupedCancellableScan(key, options, async (token) => {
     const refs: ExtendRef[] = [];
-    const files = await findWorkspaceFiles("**/*.{scss,sass}", { ...options, token });
+    const files = await findWorkspaceFiles("**/*.{scss,sass,svelte,vue}", { ...options, token });
 
     for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
-      throwIfCancellationRequested(token);
+      if (fileIndex % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
       const file = files[fileIndex];
-      const text = await readTextFile(file, { token });
+      const openText = findOpenDocumentText(file);
+      const text = openText !== undefined ? openText : await readTextFile(file, { token });
       if (!text) continue;
       if (!text.includes("@extend") || !text.includes(`%${placeholderName}`)) continue;
 

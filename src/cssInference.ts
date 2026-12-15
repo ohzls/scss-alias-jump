@@ -121,6 +121,7 @@ const MODULE_SELECTOR_TOKEN_RE = new RegExp(
   String.raw`:(?:global|local)(?=\s|$)|[\x01-\x04]|` + SELECTOR_TOKEN_RE.source,
   "g"
 );
+const LOCAL_MEMBER_TOKEN_RE = new RegExp(MODULE_SELECTOR_TOKEN_RE.source + "|#[A-Za-z_][A-Za-z0-9_-]*", "g");
 
 // Nested comma lists can multiply parent alternatives on every block. Keep
 // written selectors in wide headers, without returning a partial expansion.
@@ -307,7 +308,13 @@ export function collectCssClassSelectors(
   syntax: "scss" | "sass" = "scss",
   globalOnly = false
 ): CssClassSelector[] {
-  return scanCssClassSelectors(lines, variables, targetClassName, undefined, syntax, globalOnly).selectors;
+  return scanCssClassSelectors(lines, variables, targetClassName, undefined, syntax, globalOnly ? "global" : "all").selectors;
+}
+
+// CSS Modules export local class and ID names. Keep this scope separate
+// from template lookups, where a module exposes only :global selectors.
+export function collectScssModuleMembers(lines: string[], variables: Map<string, string>): CssClassSelector[] {
+  return scanCssClassSelectors(lines, variables, undefined, undefined, "scss", "local").selectors;
 }
 
 export function cssClassSelectorAt(
@@ -348,8 +355,10 @@ export function cssClassSelectorAt(
 
 function scanCssClassSelectors(
   lines: string[], variables: Map<string, string> | undefined, targetClassName?: string, cursor?: SelectorCursor,
-  syntax: "scss" | "sass" = "scss", globalOnly = false
+  syntax: "scss" | "sass" = "scss", scope: "all" | "global" | "local" = "all"
 ): { selectors: CssClassSelector[]; nested?: NestedToken } {
+  const selectorTokens = scope === "local" ? LOCAL_MEMBER_TOKEN_RE :
+    scope === "global" ? MODULE_SELECTOR_TOKEN_RE : SELECTOR_TOKEN_RE;
   const source = lines.join("\n");
   const masked = source.split("");
   const lineStarts: number[] = [];
@@ -423,7 +432,7 @@ function scanCssClassSelectors(
       let terminalTokenEnd = 0;
       let branchGlobal = inheritedGlobal;
       const functionScopes: boolean[] = [];
-      for (const found of branch.matchAll(globalOnly ? MODULE_SELECTOR_TOKEN_RE : SELECTOR_TOKEN_RE)) {
+      for (const found of branch.matchAll(selectorTokens)) {
         const raw = found[0];
         const scopeIndex = functionScopes.length - 1;
         const functionGlobal = functionScopes[scopeIndex];
@@ -440,7 +449,7 @@ function scanCssClassSelectors(
           functionScopes.pop();
           continue;
         }
-        const visible = !globalOnly || (functionGlobal ?? branchGlobal);
+        const visible = scope === "all" || (functionGlobal ?? branchGlobal) === (scope === "global");
         const expanded = variables && raw.includes("#{") ? resolveInterpolation(raw, variables) : raw;
         if (!expanded) continue;
         const absolute = branchStart + found.index!;
@@ -478,7 +487,7 @@ function scanCssClassSelectors(
             pending.push({ name, offset: absolute, length: raw.length, generated: true });
           }
         } else {
-          const name = extractClassName(expanded);
+          const name = scope === "local" && expanded.startsWith("#") ? expanded.slice(1) : extractClassName(expanded);
           if (!name) continue;
           terminalTokenEnd = found.index! + raw.length;
           if (targetLiterals) {
@@ -588,7 +597,7 @@ function scanCssClassSelectors(
     } else if (ch === "'" || ch === '"') {
       skipTo = skipQuote(source, i);
     } else if (ch === "(" || ch === "[") {
-      if (globalOnly && ch === "(") {
+      if (scope !== "all" && ch === "(") {
         const modifier = MODULE_SCOPE_FUNCTION.exec(
           masked.slice(Math.max(headerStart, i - MODULE_SCOPE_FUNCTION_LOOKBACK), i).join("")
         )?.[0];
@@ -630,7 +639,7 @@ function scanCssClassSelectors(
   if (lookup?.exhausted) {
     // Keep any definitions that the original bounded enumeration could find.
     const seen = new Set(selectors.map(item => `${item.line}:${item.start}`));
-    for (const match of collectCssClassSelectors(lines, variables, undefined, syntax, globalOnly)) {
+    for (const match of collectCssClassSelectors(lines, variables, undefined, syntax, scope === "global")) {
       const position = `${match.line}:${match.start}`;
       if (match.className !== lookup.target || seen.has(position)) continue;
       seen.add(position);

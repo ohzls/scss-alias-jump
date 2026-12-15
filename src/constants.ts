@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 
 // Keep in sync with package.json version for debugging.
-export const EXT_VERSION = "0.3.13";
+export const EXT_VERSION = "0.3.14";
 
 export const OUTPUT_CHANNEL_NAME = "SCSS Alias Jump";
 
@@ -56,6 +56,7 @@ export const DEFINITION_SELECTOR: vscode.DocumentSelector = [
 ];
 
 export const DOCUMENT_LINK_SELECTOR: vscode.DocumentSelector = [
+  { language: "typescriptreact", scheme: "file" },
   { language: "scss" },
   { language: "sass" },
   { language: "css" },

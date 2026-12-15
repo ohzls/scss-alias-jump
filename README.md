@@ -71,16 +71,20 @@ Supported definition patterns:
   - `%chat { &__result { &-list { &__dt { ... }}}}`
 - Nested placeholder definition with **merged `&...` selector** (parts combined on a single line):
   - `%chat { &__input-dock { ... } }`
+- Mixin-expanded placeholder definitions across `@use` / `@forward` / `@import` / `meta.load-css` modules (including aliased external directories such as `../_assets` or `vendor/_assets`):
+  - `%chat { @include chatResult.contract($bp); }` → `@mixin contract($bp) { &__result { ... } }`
+  - Resolves transitive import graphs and ignores `@extend` or `%placeholder` lookalikes inside comments, strings, and unquoted `url(...)`.
 
 Tip: open **Output → `SCSS Alias Jump`** to see `[hit]`/`[miss]` logs for debugging.
 
 ### Hover: find `@extend` usages
 
-Hover on a placeholder definition to see where it’s extended in the current workspace.
+Hover on a placeholder definition (including `&...` selectors inside a `@mixin` included from a `%placeholder` root) to see where it’s extended across `.scss`, `.sass`, `.svelte`, and `.vue` `<style lang="scss|sass">` blocks in the current workspace while ignoring comments and strings.
 
 - Hover `%chat` → shows `@extend %chat` usages
-- Hover nested selectors inside a placeholder block (heuristic):
+- Hover nested selectors inside a placeholder block or contract `@mixin`:
   - `%chat { &__input { &-docker { ... }}}` → hover `&__input` / `&-docker` to search `@extend %chat__input-docker`
+  - `%chat { @include chatResult.contract(...); }` → hover `&__result` inside `@mixin contract` to search `@extend %chat__result`
 
 
 ### Stability and large-workspace responsiveness
@@ -117,6 +121,10 @@ import styles from './ChatInput.module.scss'
 <div className={styles.fileItem}>  // Cmd+Click anywhere on "styles.fileItem"
 ```
 → Jumps to `.fileItem` in `ChatInput.module.scss`
+
+In local TSX files, Cmd/Ctrl-click follows a document link to the SCSS selector, even when TypeScript also reports a generic CSS Modules declaration. F12 still shows the definitions supplied by all providers. Keep editor links enabled for direct clicks.
+
+The extension looks for a static member in the imported `.module.scss` file first. If needed, it checks the SCSS files that module imports directly. Dynamic keys, missing selectors and matches in multiple partials keep the editor's usual navigation.
 
 The import namespace is not hardcoded to `styles`; aliases such as `layout.pageInner`,
 `appLayout.shell`, or `wbStyles.button` also work when they come from a stylesheet import:

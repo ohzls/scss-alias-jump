@@ -1,10 +1,23 @@
+import * as path from "path";
 import * as vscode from "vscode";
 import { readTextFile } from "./fsText";
-import { escapeRegExp, splitLines } from "./strings";
-import { braceDelta, hasBraceSoon, tokenBoundaryOk, firstNonCommentIdx } from "./textScan";
 import { debug as dbg } from "./output";
-import { buildOpenSelectorStack } from "./cssInference";
-import { AMP_SELECTOR_RE, PLACEHOLDER_SELECTOR_RE, SCAN_LINE_CANCELLATION_INTERVAL } from "./constants";
+import { MAX_DEFINITION_RESULTS, SCAN_LINE_CANCELLATION_INTERVAL } from "./constants";
+import { resolveSassAliasToAbsolute } from "./aliasResolve";
+import { resolveSassPathCached } from "./sassResolve";
+import { getDocFsPath } from "./docPath";
+import { getAliases, getScanMaxFileSizeBytes, getScanMaxFiles, isHoverWorkspaceScanEnabled } from "./settings";
+import { styleLanguage } from "./styleSelectors";
+import { normalizeFsPath } from "./viteWorkspaceAliases";
+import {
+  InterpolatedPlaceholderDef,
+  MixinDecl,
+  MixinIncludeSite,
+  ParsedPlaceholderStylesheet,
+  parseDocumentPlaceholders,
+  parseStylesheetPlaceholders,
+  placeholderDeclarationAtCursor,
+} from "./placeholderSyntax";
 import {
   findWorkspaceFiles,
   runDedupedCancellableScan,
@@ -14,277 +27,414 @@ import {
   yieldToExtensionHostIfNeeded,
 } from "./scan";
 
-function findOpeningBraceLine(
-  lines: string[],
-  fromLine: number,
-  lookaheadLines = 8
-): number | null {
-  for (let i = fromLine; i < Math.min(lines.length, fromLine + lookaheadLines); i++) {
-    if (lines[i].includes("{")) return i;
-  }
-  return null;
-}
+const MAX_GRAPH_FILES = 256;
+const MAX_EXTERNAL_FILES = 128;
+const MAX_NEIGHBOR_FILES = 64;
+const MAX_IMPORT_DEPTH = 8;
+const MAX_MIXIN_DEPTH = 6;
+const MAX_REVERSE_CALLER_DEPTH = 4;
 
-function findBlockEndLine(lines: string[], openLine: number): number {
-  let depth = 0;
-  for (let i = openLine; i < lines.length; i++) {
-    depth += braceDelta(lines[i] ?? "");
-    if (i === openLine && depth <= 0) {
-      return i;
-    }
-    if (i > openLine && depth <= 0) return i;
-  }
-  return lines.length - 1;
-}
-
-function findNearestEnclosingPlaceholderOpenLine(
-  lines: string[],
-  atLine: number
-): { name: string; openLine: number } | null {
-  const re = /%([A-Za-z0-9_-]+)/g;
-  for (let i = atLine; i >= 0; i--) {
-    const line = lines[i] ?? "";
-    if (line.includes("@extend")) continue;
-    re.lastIndex = 0;
-    const m = re.exec(line);
-    if (!m) continue;
-    const name = m[1];
-    const idx = m.index;
-    const token = `%${name}`;
-    if (!tokenBoundaryOk(line, idx, token.length)) continue;
-    if (!hasBraceSoon(lines, i, idx + token.length)) continue;
-
-    const braceLine = findOpeningBraceLine(lines, i, 8);
-    if (braceLine == null) continue;
-    let depth = 0;
-    for (let j = braceLine; j <= atLine; j++) {
-      depth += braceDelta(lines[j] ?? "");
-      if (j === braceLine && depth <= 0) {
-        break;
-      }
-    }
-    if (depth > 0) return { name, openLine: braceLine };
-  }
-  return null;
-}
+type StylesheetCache = Map<string, ParsedPlaceholderStylesheet | null>;
+type RawTextCache = Map<string, string | null>;
+type InterpolatedHit = { prefix: string; location: vscode.Location };
+type ResolvedMixin = { uri: vscode.Uri; parsed: ParsedPlaceholderStylesheet; decl: MixinDecl };
 
 export function inferNestedPlaceholderNameAtLine(lines: string[], lineNo: number): string | null {
-  const base = findNearestEnclosingPlaceholderOpenLine(lines, lineNo);
-  if (!base) return null;
-
-  let relDepth = 0;
-  const segStack: Array<{ seg: string; depth: number }> = [];
-
-  for (let i = base.openLine; i <= lineNo; i++) {
-    const line = lines[i] ?? "";
-    const depthBefore = relDepth;
-
-    while (segStack.length > 0 && depthBefore < segStack[segStack.length - 1].depth) {
-      segStack.pop();
-    }
-
-    if (i != base.openLine && depthBefore >= 1) {
-      const m = AMP_SELECTOR_RE.exec(line);
-      if (m) {
-        const seg = m[0].slice(1);
-        if (line.includes("{")) {
-          segStack.push({ seg, depth: depthBefore + 1 });
-        }
-      }
-    }
-
-    relDepth += braceDelta(line);
-  }
-
-  const suffix = segStack.map((s) => s.seg).join("");
-  return `${base.name}${suffix}`;
+  const parsed = parseStylesheetPlaceholders(lines.join("\n"), "scss");
+  return parsed.directDefs.find((def) => def.line === lineNo)?.name ?? null;
 }
 
 export function inferPlaceholderNameFromOpenStack(lines: string[], lineNo: number): string | null {
-  const stack = buildOpenSelectorStack(lines, lineNo);
-
-  let baseIdx = -1;
-  let baseName: string | null = null;
-  for (let i = stack.length - 1; i >= 0; i--) {
-    const t = stack[i]?.text ?? "";
-    const m = PLACEHOLDER_SELECTOR_RE.exec(t);
-    if (m) {
-      baseIdx = i;
-      baseName = m[1];
-      break;
-    }
-  }
-  if (!baseName) return null;
-
-  const suffixParts: string[] = [];
-  for (let i = baseIdx + 1; i < stack.length; i++) {
-    const t = stack[i]?.text ?? "";
-    const m = AMP_SELECTOR_RE.exec(t);
-    if (m) suffixParts.push(m[0].slice(1));
-  }
-
-  return `${baseName}${suffixParts.join("")}`;
+  return inferNestedPlaceholderNameAtLine(lines, lineNo);
 }
 
-function splitPlaceholderName(placeholderName: string): { root: string; parts: string[] } {
-  const seps = ["__", "--", "_", "-"] as const;
-
-  const splitCamel = (s: string) => {
-    const parts: string[] = [];
-    let start = 0;
-    for (let i = 1; i < s.length; i++) {
-      const prev = s[i - 1] ?? "";
-      const cur = s[i] ?? "";
-      const next = s[i + 1] ?? "";
-      const prevIsLowerOrDigit = /[a-z0-9]/.test(prev);
-      const curIsUpper = /[A-Z]/.test(cur);
-      const prevIsUpper = /[A-Z]/.test(prev);
-      const nextIsLower = /[a-z]/.test(next);
-
-      const boundary = (curIsUpper && prevIsLowerOrDigit) || (prevIsUpper && curIsUpper && nextIsLower);
-      if (boundary) {
-        const seg = s.slice(start, i);
-        if (seg) parts.push(seg);
-        start = i;
-      }
-    }
-    const last = s.slice(start);
-    if (last) parts.push(last);
-    return parts;
-  };
-
-  const findNextSep = (s: string, from: number) => {
-    let bestIdx = -1;
-    let bestSep: (typeof seps)[number] | null = null;
-    for (const sep of seps) {
-      const idx = s.indexOf(sep, from);
-      if (idx === -1) continue;
-      if (bestIdx === -1 || idx < bestIdx || (idx === bestIdx && sep.length > (bestSep?.length ?? 0))) {
-        bestIdx = idx;
-        bestSep = sep;
-      }
-    }
-    return { idx: bestIdx, sep: bestSep };
-  };
-
-  const first = findNextSep(placeholderName, 1);
-  if (first.idx === -1 || !first.sep) {
-    if (/[A-Z]/.test(placeholderName)) {
-      const camelParts = splitCamel(placeholderName);
-      if (camelParts.length >= 2) {
-        return { root: camelParts[0], parts: camelParts.slice(1) };
-      }
-    }
-    return { root: placeholderName, parts: [] };
-  }
-
-  const root = placeholderName.slice(0, first.idx);
-  const parts: string[] = [];
-  let pos = first.idx;
-  while (pos < placeholderName.length) {
-    const { idx, sep } = findNextSep(placeholderName, pos);
-    if (idx !== pos || !sep) break;
-    pos += sep.length;
-
-    const next = findNextSep(placeholderName, pos);
-    const end = next.idx === -1 ? placeholderName.length : next.idx;
-    const seg = placeholderName.slice(pos, end);
-    parts.push(sep + seg);
-    pos = end;
-  }
-
-  return { root, parts };
-}
-
-function buildPrefixCandidates(root: string, parts: string[]) {
-  const out: Array<{ prefix: string; usedParts: number }> = [];
-  let acc = root;
-  out.push({ prefix: acc, usedParts: 0 });
-  for (let i = 0; i < parts.length; i++) {
-    acc += parts[i];
-    out.push({ prefix: acc, usedParts: i + 1 });
-  }
-  return out.sort((a, b) => b.usedParts - a.usedParts);
-}
-
-function findNestedChainInBlock(
-  lines: string[],
-  blockOpenLine: number,
-  blockEndLine: number,
-  remainingParts: string[]
-): { line: number; ch: number } | null {
-  if (remainingParts.length === 0) return null;
-
-  const buildNeedles = (parts: string[]) => {
-    const out: Array<{ needle: string; consume: number }> = [];
-    for (let k = parts.length; k >= 1; k--) {
-      out.push({ needle: `&${parts.slice(0, k).join("")}`, consume: k });
-    }
-    return out;
-  };
-
-  let depth = 0;
-  for (let i = blockOpenLine; i <= blockEndLine; i++) {
-    const depthBefore = depth;
-    const line = lines[i] ?? "";
-
-    if (i === blockOpenLine) {
-      depth += braceDelta(line);
-      continue;
-    }
-
-    if (depthBefore === 1) {
-      for (const cand of buildNeedles(remainingParts)) {
-        const hitAt = line.indexOf(cand.needle);
-        if (hitAt < 0) continue;
-
-        const openJ = findOpeningBraceLine(lines, i, 6);
-        if (openJ == null || openJ > blockEndLine) continue;
-
-        const nestedEnd = findBlockEndLine(lines, openJ);
-        if (cand.consume === remainingParts.length) return { line: i, ch: hitAt };
-
-        const deeper = findNestedChainInBlock(
-          lines,
-          openJ,
-          Math.min(nestedEnd, blockEndLine),
-          remainingParts.slice(cand.consume)
-        );
-        if (deeper) return deeper;
-      }
-    }
-
-    depth += braceDelta(line);
-  }
-
-  return null;
-}
-
-function getWorkspaceFoldersInSearchOrder(forUri: vscode.Uri): readonly vscode.WorkspaceFolder[] {
+function getWorkspaceFoldersInSearchOrder(forUri?: vscode.Uri): readonly vscode.WorkspaceFolder[] {
   const folders = vscode.workspace.workspaceFolders ?? [];
-  if (folders.length <= 1) return folders;
+  if (folders.length <= 1 || !forUri) return folders;
 
-  const primary = vscode.workspace.getWorkspaceFolder(forUri);
+  const primary = vscode.workspace.getWorkspaceFolder?.(forUri);
   if (!primary) return folders;
 
   return [primary, ...folders.filter((f) => f.uri.toString() !== primary.uri.toString())];
 }
 
-function findDirectPlaceholderDefinitionOnLine(
-  lines: string[],
-  lineNo: number,
-  token: string
-): { line: number; ch: number } | null {
-  const line = lines[lineNo] ?? "";
-  if (!line.includes(token)) return null;
-  if (line.includes("@extend")) return null;
+function makeCheckCancel(token?: vscode.CancellationToken): () => void {
+  return () => {
+    throwIfCancellationRequested(token);
+  };
+}
 
-  const idx = line.indexOf(token);
-  if (idx < 0) return null;
-  if (!tokenBoundaryOk(line, idx, token.length)) return null;
-  if (!hasBraceSoon(lines, lineNo, idx + token.length)) return null;
+function findOpenDocumentText(uri: vscode.Uri): string | null | undefined {
+  const targetNorm = normalizeFsPath(uri.fsPath);
+  for (const doc of vscode.workspace.textDocuments ?? []) {
+    if (doc.uri.scheme !== "file") continue;
+    if (normalizeFsPath(doc.uri.fsPath) !== targetNorm) continue;
+    const text = doc.getText();
+    if (Buffer.byteLength(text, "utf8") <= getScanMaxFileSizeBytes(uri)) {
+      return text;
+    }
+    return null;
+  }
+  return undefined;
+}
 
-  return { line: lineNo, ch: idx };
+async function readRawStylesheetText(
+  uri: vscode.Uri,
+  rawCache: RawTextCache,
+  token?: vscode.CancellationToken
+): Promise<string | null> {
+  throwIfCancellationRequested(token);
+  const key = normalizeFsPath(uri.fsPath);
+  if (rawCache.has(key)) return rawCache.get(key) ?? null;
+
+  const openText = findOpenDocumentText(uri);
+  const text = openText !== undefined ? openText : await readTextFile(uri, { token });
+  rawCache.set(key, text);
+  return text;
+}
+
+async function readParsedStylesheet(
+  uri: vscode.Uri,
+  rawCache: RawTextCache,
+  parsedCache: StylesheetCache,
+  token?: vscode.CancellationToken
+): Promise<ParsedPlaceholderStylesheet | null> {
+  throwIfCancellationRequested(token);
+  const key = normalizeFsPath(uri.fsPath);
+  if (parsedCache.has(key)) return parsedCache.get(key) ?? null;
+
+  const text = await readRawStylesheetText(uri, rawCache, token);
+  if (text === null) {
+    parsedCache.set(key, null);
+    return null;
+  }
+
+  const parsed = parseDocumentPlaceholders(text, styleLanguage("", uri.fsPath), makeCheckCancel(token));
+  parsedCache.set(key, parsed);
+  return parsed;
+}
+
+async function resolveImportTarget(
+  importPath: string,
+  fromFsPath: string,
+  fallbackWorkspaceUri: vscode.Uri,
+  token?: vscode.CancellationToken
+): Promise<vscode.Uri | null> {
+  const trimmed = importPath.trim();
+  if (!trimmed || trimmed.startsWith("sass:") || /^[a-z][\w+.-]*:/i.test(trimmed)) {
+    return null;
+  }
+
+  const fromUri = vscode.Uri.file(fromFsPath);
+  const inWorkspace = vscode.workspace.getWorkspaceFolder?.(fromUri);
+  const useLocal = trimmed.startsWith(".") || trimmed.startsWith("/") || Boolean(inWorkspace);
+  const ctxFsPath = useLocal ? fromFsPath : fallbackWorkspaceUri.fsPath;
+  const ctxUri = useLocal ? fromUri : fallbackWorkspaceUri;
+
+  const abs = await resolveSassAliasToAbsolute(trimmed, ctxFsPath, getAliases(ctxUri), ctxUri, token);
+  if (abs) {
+    throwIfCancellationRequested(token);
+    const resolved = await resolveSassPathCached(abs);
+    throwIfCancellationRequested(token);
+    if (resolved) return vscode.Uri.file(resolved);
+  }
+
+  // Fallback for bare relative Sass imports (e.g. `@forward '__placeholders';`)
+  if (!trimmed.startsWith(".") && !trimmed.startsWith("/")) {
+    const relCandidate = path.resolve(path.dirname(fromFsPath), trimmed);
+    const resolvedRel = await resolveSassPathCached(relCandidate);
+    throwIfCancellationRequested(token);
+    if (resolvedRel) return vscode.Uri.file(resolvedRel);
+  }
+
+  return null;
+}
+
+async function resolveExportedMixin(
+  fileUri: vscode.Uri,
+  parsed: ParsedPlaceholderStylesheet,
+  exportedName: string,
+  fallbackWorkspaceUri: vscode.Uri,
+  rawCache: RawTextCache,
+  parsedCache: StylesheetCache,
+  token: vscode.CancellationToken | undefined,
+  depth: number,
+  visited: Set<string>
+): Promise<ResolvedMixin[]> {
+  throwIfCancellationRequested(token);
+  if (depth > MAX_IMPORT_DEPTH) return [];
+
+  const visitKey = `${normalizeFsPath(fileUri.fsPath)}::${exportedName}`;
+  if (visited.has(visitKey)) return [];
+  visited.add(visitKey);
+
+  const out: ResolvedMixin[] = [];
+  for (const decl of parsed.mixins.get(exportedName) ?? []) {
+    out.push({ uri: fileUri, parsed, decl });
+  }
+
+  for (const imp of parsed.imports) {
+    if (imp.kind !== "forward" && imp.kind !== "import") continue;
+    let targetName = exportedName;
+    if (imp.kind === "forward") {
+      if (imp.asPrefix) {
+        if (!exportedName.startsWith(imp.asPrefix)) continue;
+        targetName = exportedName.slice(imp.asPrefix.length);
+      }
+      if (imp.hide.has(targetName)) continue;
+      if (imp.show && !imp.show.has(targetName)) continue;
+    }
+    const nextUri = await resolveImportTarget(imp.importPath, fileUri.fsPath, fallbackWorkspaceUri, token);
+    if (!nextUri) continue;
+    const nextParsed = await readParsedStylesheet(nextUri, rawCache, parsedCache, token);
+    if (!nextParsed) continue;
+    const nested = await resolveExportedMixin(
+      nextUri,
+      nextParsed,
+      targetName,
+      fallbackWorkspaceUri,
+      rawCache,
+      parsedCache,
+      token,
+      depth + 1,
+      visited
+    );
+    out.push(...nested);
+  }
+
+  return out;
+}
+
+async function resolveMixinDeclaration(
+  fromUri: vscode.Uri,
+  fromParsed: ParsedPlaceholderStylesheet,
+  namespace: string | null,
+  mixinName: string,
+  fallbackWorkspaceUri: vscode.Uri,
+  rawCache: RawTextCache,
+  parsedCache: StylesheetCache,
+  token: vscode.CancellationToken | undefined
+): Promise<ResolvedMixin[]> {
+  const out: ResolvedMixin[] = [];
+  const visited = new Set<string>();
+
+  if (namespace !== null) {
+    for (const imp of fromParsed.imports) {
+      if (imp.kind !== "use" || imp.namespace !== namespace) continue;
+      const targetUri = await resolveImportTarget(imp.importPath, fromUri.fsPath, fallbackWorkspaceUri, token);
+      if (!targetUri) continue;
+      const targetParsed = await readParsedStylesheet(targetUri, rawCache, parsedCache, token);
+      if (!targetParsed) continue;
+      out.push(
+        ...(await resolveExportedMixin(
+          targetUri,
+          targetParsed,
+          mixinName,
+          fallbackWorkspaceUri,
+          rawCache,
+          parsedCache,
+          token,
+          0,
+          visited
+        ))
+      );
+    }
+    return out;
+  }
+
+  for (const decl of fromParsed.mixins.get(mixinName) ?? []) {
+    out.push({ uri: fromUri, parsed: fromParsed, decl });
+  }
+
+  for (const imp of fromParsed.imports) {
+    const isWildcardUse = imp.kind === "use" && imp.namespace === "*";
+    if (!isWildcardUse && imp.kind !== "import") continue;
+    const targetUri = await resolveImportTarget(imp.importPath, fromUri.fsPath, fallbackWorkspaceUri, token);
+    if (!targetUri) continue;
+    const targetParsed = await readParsedStylesheet(targetUri, rawCache, parsedCache, token);
+    if (!targetParsed) continue;
+    out.push(
+      ...(await resolveExportedMixin(
+        targetUri,
+        targetParsed,
+        mixinName,
+        fallbackWorkspaceUri,
+        rawCache,
+        parsedCache,
+        token,
+        0,
+        visited
+      ))
+    );
+  }
+
+  return out;
+}
+
+async function expandIncludeForDefinition(
+  callerUri: vscode.Uri,
+  callerParsed: ParsedPlaceholderStylesheet,
+  includeSite: MixinIncludeSite,
+  inheritedAbsPrefixes: readonly string[],
+  placeholderName: string,
+  fallbackWorkspaceUri: vscode.Uri,
+  rawCache: RawTextCache,
+  parsedCache: StylesheetCache,
+  token: vscode.CancellationToken | undefined,
+  depth: number,
+  visited: Set<string>,
+  pushExact: (loc: vscode.Location) => void,
+  interpolatedOut: InterpolatedHit[]
+): Promise<void> {
+  throwIfCancellationRequested(token);
+  if (depth > MAX_MIXIN_DEPTH) return;
+
+  const resolvedMixins = await resolveMixinDeclaration(
+    callerUri,
+    callerParsed,
+    includeSite.namespace,
+    includeSite.mixinName,
+    fallbackWorkspaceUri,
+    rawCache,
+    parsedCache,
+    token
+  );
+
+  for (const resolved of resolvedMixins) {
+    const sortedPrefixes = [...inheritedAbsPrefixes].sort();
+    const visitKey = `${normalizeFsPath(resolved.uri.fsPath)}::${resolved.decl.name}:${resolved.decl.line}:${sortedPrefixes.join(",")}`;
+    if (visited.has(visitKey)) continue;
+    visited.add(visitKey);
+
+    for (const def of resolved.decl.absoluteDefs) {
+      if (def.name === placeholderName) {
+        pushExact(new vscode.Location(resolved.uri, new vscode.Position(def.line, def.ch)));
+      }
+    }
+
+    for (const prefix of inheritedAbsPrefixes) {
+      if (!placeholderName.startsWith(prefix)) continue;
+      for (const rel of resolved.decl.relativeDefs) {
+        if (`${prefix}${rel.suffix}` === placeholderName) {
+          pushExact(new vscode.Location(resolved.uri, new vscode.Position(rel.line, rel.ch)));
+        }
+      }
+    }
+
+    for (const idef of resolved.decl.absoluteInterpolatedDefs) {
+      if (idef.prefix.length > 0) {
+        interpolatedOut.push({
+          prefix: idef.prefix,
+          location: new vscode.Location(resolved.uri, new vscode.Position(idef.line, idef.ch)),
+        });
+      }
+    }
+
+    for (const idef of resolved.decl.relativeInterpolatedDefs) {
+      for (const prefix of inheritedAbsPrefixes) {
+        const fullPrefix = `${prefix}${idef.prefix}`;
+        if (fullPrefix.length > 0) {
+          interpolatedOut.push({
+            prefix: fullPrefix,
+            location: new vscode.Location(resolved.uri, new vscode.Position(idef.line, idef.ch)),
+          });
+        }
+      }
+    }
+
+    for (const nestedInclude of resolved.decl.includes) {
+      const nextPrefixes: string[] = [...nestedInclude.absolutePrefixes];
+      for (const prefix of inheritedAbsPrefixes) {
+        for (const rel of nestedInclude.mixinRelativePrefixes) {
+          const combined = `${prefix}${rel}`;
+          if (!nextPrefixes.includes(combined)) nextPrefixes.push(combined);
+        }
+      }
+      await expandIncludeForDefinition(
+        resolved.uri,
+        resolved.parsed,
+        nestedInclude,
+        nextPrefixes,
+        placeholderName,
+        fallbackWorkspaceUri,
+        rawCache,
+        parsedCache,
+        token,
+        depth + 1,
+        visited,
+        pushExact,
+        interpolatedOut
+      );
+    }
+  }
+}
+
+async function collectDefsFromStylesheet(
+  fileUri: vscode.Uri,
+  parsed: ParsedPlaceholderStylesheet,
+  placeholderName: string,
+  fallbackWorkspaceUri: vscode.Uri,
+  rawCache: RawTextCache,
+  parsedCache: StylesheetCache,
+  token: vscode.CancellationToken | undefined,
+  pushExact: (loc: vscode.Location) => void,
+  interpolatedOut: InterpolatedHit[]
+): Promise<void> {
+  for (const def of parsed.directDefs) {
+    if (def.name === placeholderName) {
+      pushExact(new vscode.Location(fileUri, new vscode.Position(def.line, def.ch)));
+    }
+  }
+
+  for (const idef of parsed.interpolatedDefs) {
+    if (idef.prefix.length > 0) {
+      interpolatedOut.push({
+        prefix: idef.prefix,
+        location: new vscode.Location(fileUri, new vscode.Position(idef.line, idef.ch)),
+      });
+    }
+  }
+
+  const visitedMixins = new Set<string>();
+  for (const inc of parsed.includes) {
+    await expandIncludeForDefinition(
+      fileUri,
+      parsed,
+      inc,
+      inc.absolutePrefixes,
+      placeholderName,
+      fallbackWorkspaceUri,
+      rawCache,
+      parsedCache,
+      token,
+      0,
+      visitedMixins,
+      pushExact,
+      interpolatedOut
+    );
+  }
+}
+
+function selectLongestInterpolatedHits(placeholderName: string, hits: readonly InterpolatedHit[]): vscode.Location[] {
+  let bestLen = 0;
+  const best: vscode.Location[] = [];
+  const seen = new Set<string>();
+
+  for (const hit of hits) {
+    if (!hit.prefix || !placeholderName.startsWith(hit.prefix)) continue;
+    const key = `${hit.location.uri.toString()}::${hit.location.range.start.line}:${hit.location.range.start.character}`;
+    if (hit.prefix.length > bestLen) {
+      bestLen = hit.prefix.length;
+      best.length = 0;
+      seen.clear();
+      seen.add(key);
+      best.push(hit.location);
+    } else if (hit.prefix.length === bestLen && !seen.has(key)) {
+      seen.add(key);
+      best.push(hit.location);
+    }
+  }
+  return best;
 }
 
 export async function findPlaceholderDefinitions(
@@ -294,181 +444,432 @@ export async function findPlaceholderDefinitions(
   options: WorkspaceScanOptions = {}
 ): Promise<vscode.Location[]> {
   const scanOptions: WorkspaceScanOptions = { ...options, forUri };
-  const key = scanCacheKey("placeholder-definitions", placeholderName, scanOptions);
+  const key = scanCacheKey("placeholder-definitions", `${forUri.toString()}::${placeholderName}`, scanOptions);
 
   return runDedupedCancellableScan(key, scanOptions, async (token) => {
+    const rawCache: RawTextCache = new Map();
+    const parsedCache: StylesheetCache = new Map();
+    const exactHits: vscode.Location[] = [];
+    const seenExact = new Set<string>();
+
+    const pushExact = (loc: vscode.Location) => {
+      if (exactHits.length >= MAX_DEFINITION_RESULTS) return;
+      const k = `${loc.uri.toString()}::${loc.range.start.line}:${loc.range.start.character}`;
+      if (seenExact.has(k)) return;
+      seenExact.add(k);
+      exactHits.push(loc);
+    };
+
+    const maxGraph = Math.min(getScanMaxFiles(forUri), MAX_GRAPH_FILES);
+    const graphVisited = new Set<string>();
+    const graphQueue: vscode.Uri[] = [forUri];
+    const phase1Interpolated: InterpolatedHit[] = [];
+
+    // Phase 1: follow the reachable @use/@forward/@import graph from the consumer file.
+    for (let idx = 0; idx < graphQueue.length && graphVisited.size < maxGraph; idx++) {
+      if (idx % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
+      const uri = graphQueue[idx];
+      const norm = normalizeFsPath(uri.fsPath);
+      if (graphVisited.has(norm)) continue;
+      graphVisited.add(norm);
+
+      const parsed = await readParsedStylesheet(uri, rawCache, parsedCache, token);
+      if (!parsed) continue;
+
+      await collectDefsFromStylesheet(
+        uri,
+        parsed,
+        placeholderName,
+        forUri,
+        rawCache,
+        parsedCache,
+        token,
+        pushExact,
+        phase1Interpolated
+      );
+
+      for (const imp of parsed.imports) {
+        const nextUri = await resolveImportTarget(imp.importPath, uri.fsPath, forUri, token);
+        if (!nextUri) continue;
+        const nextNorm = normalizeFsPath(nextUri.fsPath);
+        if (!graphVisited.has(nextNorm)) graphQueue.push(nextUri);
+      }
+
+      await yieldToExtensionHostIfNeeded(idx + 1, token);
+    }
+
+    if (exactHits.length > 0) {
+      if (out) dbg(out, `[hit] @extend %${placeholderName} -> ${exactHits.length}개 정의 후보 (import graph)`);
+      return exactHits;
+    }
+
+    // Phase 1.5: if forUri is outside workspace folders (e.g. ../_assets), check its local neighborhood first
+    // so it does not cross-wire into a workspace vendored copy.
+    if (!vscode.workspace.getWorkspaceFolder?.(forUri)) {
+      const neighborQueue: vscode.Uri[] = await listNeighborStyleFiles(forUri, token);
+      const neighborFallbackUri = resolveFallbackWorkspaceUri(forUri);
+      for (let nIdx = 0; nIdx < neighborQueue.length && graphVisited.size < maxGraph; nIdx++) {
+        if (nIdx % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
+        const uri = neighborQueue[nIdx];
+        const norm = normalizeFsPath(uri.fsPath);
+        if (graphVisited.has(norm)) continue;
+        graphVisited.add(norm);
+
+        const parsed = await readParsedStylesheet(uri, rawCache, parsedCache, token);
+        if (!parsed) continue;
+
+        await collectDefsFromStylesheet(
+          uri,
+          parsed,
+          placeholderName,
+          neighborFallbackUri,
+          rawCache,
+          parsedCache,
+          token,
+          pushExact,
+          phase1Interpolated
+        );
+
+        for (const imp of parsed.imports) {
+          const nextUri = await resolveImportTarget(imp.importPath, uri.fsPath, neighborFallbackUri, token);
+          if (!nextUri) continue;
+          const nextNorm = normalizeFsPath(nextUri.fsPath);
+          if (!graphVisited.has(nextNorm)) neighborQueue.push(nextUri);
+        }
+
+        await yieldToExtensionHostIfNeeded(nIdx + 1, token);
+      }
+
+      if (exactHits.length > 0) {
+        if (out) dbg(out, `[hit] @extend %${placeholderName} -> ${exactHits.length}개 정의 후보 (external neighborhood)`);
+        return exactHits;
+      }
+    }
+
+    // Phase 2: bounded workspace fallback (and external imports referenced by workspace files).
     const folders = getWorkspaceFoldersInSearchOrder(forUri);
-    const tokenText = `%${placeholderName}`;
-    const hitKey = (loc: vscode.Location) => `${loc.uri.toString()}::${loc.range.start.line}:${loc.range.start.character}`;
-    const hits: vscode.Location[] = [];
-    const seen = new Set<string>();
+    const folderScopes: Array<readonly vscode.WorkspaceFolder[] | undefined> =
+      folders.length > 0 ? folders.map((f) => [f]) : [undefined];
+    const phase2Interpolated: InterpolatedHit[] = [];
+    const scannedFiles = new Set<string>(graphVisited);
 
-    const filesCache = new Map<string, readonly vscode.Uri[]>();
-    const textCache = new Map<string, string | null>();
-
-    const listFiles = async (folder: vscode.WorkspaceFolder) => {
+    for (const workspaceFolders of folderScopes) {
       throwIfCancellationRequested(token);
-      const key = folder.uri.toString();
-      const cached = filesCache.get(key);
-      if (cached) return cached;
-      const files = await findWorkspaceFiles("**/*.{scss,sass}", { ...scanOptions, token, workspaceFolders: [folder] });
-      filesCache.set(key, files);
-      return files;
-    };
-
-    const getText = async (file: vscode.Uri) => {
-      throwIfCancellationRequested(token);
-      const key = file.toString();
-      if (textCache.has(key)) return textCache.get(key) ?? null;
-      const t = await readTextFile(file, { token });
-      textCache.set(key, t);
-      return t;
-    };
-
-    const pushHit = (loc: vscode.Location) => {
-      const k = hitKey(loc);
-      if (seen.has(k)) return;
-      seen.add(k);
-      hits.push(loc);
-    };
-
-    for (const folder of folders) {
-      const files = await listFiles(folder);
-      for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
-        throwIfCancellationRequested(token);
-        const file = files[fileIndex];
-        const text = await getText(file);
-        if (!text || !text.includes(tokenText)) continue;
-
-        const lines = splitLines(text);
-        for (let i = 0; i < lines.length; i++) {
-          if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-          const direct = findDirectPlaceholderDefinitionOnLine(lines, i, tokenText);
-          if (!direct) continue;
-          pushHit(new vscode.Location(file, new vscode.Position(direct.line, direct.ch)));
-        }
-        await yieldToExtensionHostIfNeeded(fileIndex + 1, token);
-      }
-    }
-
-    const split = splitPlaceholderName(placeholderName);
-    const prefixes = buildPrefixCandidates(split.root, split.parts);
-
-    for (const folder of folders) {
-      const files = await listFiles(folder);
+      const files = await findWorkspaceFiles("**/*.{scss,sass}", { ...scanOptions, token, workspaceFolders });
+      const externalQueue: Array<{ uri: vscode.Uri; rootUri: vscode.Uri }> = [];
+      const queuedExternal = new Set<string>();
+      const enqueueExternal = (uri: vscode.Uri, rootUri: vscode.Uri) => {
+        const nextNorm = normalizeFsPath(uri.fsPath);
+        if (scannedFiles.has(nextNorm) || queuedExternal.has(nextNorm)) return;
+        queuedExternal.add(nextNorm);
+        externalQueue.push({ uri, rootUri });
+      };
 
       for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
-        throwIfCancellationRequested(token);
+        if (fileIndex % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
         const file = files[fileIndex];
-        const text = await getText(file);
-        if (!text) continue;
-        if (!prefixes.some((p) => text.includes(`%${p.prefix}`))) continue;
+        const norm = normalizeFsPath(file.fsPath);
+        if (scannedFiles.has(norm)) continue;
+        scannedFiles.add(norm);
 
-        const lines = splitLines(text);
-        for (const pref of prefixes) {
-          const baseToken = `%${pref.prefix}`;
-          for (let i = 0; i < lines.length; i++) {
-            if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-            const line = lines[i] ?? "";
-            if (!line.includes(baseToken)) continue;
-            if (line.includes("@extend")) continue;
+        const parsed = await readParsedStylesheet(file, rawCache, parsedCache, token);
+        if (!parsed) continue;
 
-            const idx = line.indexOf(baseToken);
-            if (idx < 0) continue;
-            if (!tokenBoundaryOk(line, idx, baseToken.length)) continue;
+        await collectDefsFromStylesheet(
+          file,
+          parsed,
+          placeholderName,
+          file,
+          rawCache,
+          parsedCache,
+          token,
+          pushExact,
+          phase2Interpolated
+        );
 
-            const braceLine = findOpeningBraceLine(lines, i);
-            if (braceLine == null) continue;
-            const endLine = findBlockEndLine(lines, braceLine);
-
-            const remaining = split.parts.slice(pref.usedParts);
-            const found = findNestedChainInBlock(lines, braceLine, endLine, remaining);
-            if (found) {
-              pushHit(new vscode.Location(file, new vscode.Position(found.line, found.ch)));
-            }
-          }
+        for (const imp of parsed.imports) {
+          const nextUri = await resolveImportTarget(imp.importPath, file.fsPath, file, token);
+          if (nextUri) enqueueExternal(nextUri, file);
         }
+
         await yieldToExtensionHostIfNeeded(fileIndex + 1, token);
       }
-    }
 
-    if (hits.length === 0) {
-      const shorterPrefixes = prefixes
-        .filter((p) => p.usedParts < split.parts.length)
-        .sort((a, b) => b.usedParts - a.usedParts);
+      let externalProcessed = 0;
+      for (let extIdx = 0; extIdx < externalQueue.length && externalProcessed < MAX_EXTERNAL_FILES; extIdx++) {
+        throwIfCancellationRequested(token);
+        const { uri, rootUri } = externalQueue[extIdx];
+        const norm = normalizeFsPath(uri.fsPath);
+        if (scannedFiles.has(norm)) continue;
+        scannedFiles.add(norm);
+        externalProcessed++;
 
-      for (const pref of shorterPrefixes) {
-        const baseToken = `%${pref.prefix}`;
-        for (const folder of folders) {
-          const files = await listFiles(folder);
-          for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
-            throwIfCancellationRequested(token);
-            const file = files[fileIndex];
-            const text = await getText(file);
-            if (!text || !text.includes(baseToken)) continue;
-            const lines = splitLines(text);
-            for (let i = 0; i < lines.length; i++) {
-              if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-              const direct = findDirectPlaceholderDefinitionOnLine(lines, i, baseToken);
-              if (!direct) continue;
-              if (out) {
-                dbg(
-                  out,
-                  `[fallback] @extend %${placeholderName} -> %${pref.prefix} @ ${file.fsPath}:${direct.line + 1}`
-                );
-              }
-              return [new vscode.Location(file, new vscode.Position(direct.line, direct.ch))];
-            }
-            await yieldToExtensionHostIfNeeded(fileIndex + 1, token);
-          }
+        const parsed = await readParsedStylesheet(uri, rawCache, parsedCache, token);
+        if (!parsed) continue;
+
+        await collectDefsFromStylesheet(
+          uri,
+          parsed,
+          placeholderName,
+          rootUri,
+          rawCache,
+          parsedCache,
+          token,
+          pushExact,
+          phase2Interpolated
+        );
+
+        for (const imp of parsed.imports) {
+          const nextUri = await resolveImportTarget(imp.importPath, uri.fsPath, rootUri, token);
+          if (nextUri) enqueueExternal(nextUri, rootUri);
         }
+
+        await yieldToExtensionHostIfNeeded(externalProcessed, token);
       }
 
-      for (const pref of shorterPrefixes) {
-        const re = new RegExp(`%${escapeRegExp(pref.prefix)}(?:__|--|_|-)?#\{`, "g");
-        for (const folder of folders) {
-          const files = await listFiles(folder);
-          for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
-            throwIfCancellationRequested(token);
-            const file = files[fileIndex];
-            const text = await getText(file);
-            if (!text) continue;
-            re.lastIndex = 0;
-            if (!re.test(text)) continue;
-            const lines = splitLines(text);
-            for (let i = 0; i < lines.length; i++) {
-              if (i % SCAN_LINE_CANCELLATION_INTERVAL === 0) throwIfCancellationRequested(token);
-              const line = lines[i] ?? "";
-              re.lastIndex = 0;
-              const m = line.match(re);
-              if (!m) continue;
-              re.lastIndex = 0;
-              const idx = line.search(re);
-              if (idx < 0) continue;
-              if (line.includes("@extend")) continue;
-              if (!hasBraceSoon(lines, i, idx + 2)) continue;
-              if (out) {
-                dbg(
-                  out,
-                  `[fallback] @extend %${placeholderName} -> %${pref.prefix}{interpolation} @ ${file.fsPath}:${i + 1}`
-                );
-              }
-              return [new vscode.Location(file, new vscode.Position(i, idx))];
-            }
-            await yieldToExtensionHostIfNeeded(fileIndex + 1, token);
-          }
-        }
+      if (exactHits.length > 0) {
+        if (out) dbg(out, `[hit] @extend %${placeholderName} -> ${exactHits.length}개 정의 후보`);
+        return exactHits;
       }
     }
 
-    throwIfCancellationRequested(token);
-
-    if (hits.length === 0) {
-      if (out) dbg(out, `[miss] @extend %${placeholderName} (placeholder definition not found)`);
-      return [];
+    // Phase 3: interpolated placeholder fallback only (never fall back to plain prefix).
+    const interpHits = selectLongestInterpolatedHits(placeholderName, phase1Interpolated);
+    if (interpHits.length > 0) {
+      if (out) dbg(out, `[fallback] @extend %${placeholderName} -> interpolated (${interpHits.length})`);
+      return interpHits;
     }
 
-    if (out) dbg(out, `[hit] @extend %${placeholderName} -> ${hits.length}개 정의 후보`);
-    return hits;
+    const wsInterpHits = selectLongestInterpolatedHits(placeholderName, phase2Interpolated);
+    if (wsInterpHits.length > 0) {
+      if (out) dbg(out, `[fallback] @extend %${placeholderName} -> interpolated (${wsInterpHits.length})`);
+      return wsInterpHits;
+    }
+
+    if (out) dbg(out, `[miss] @extend %${placeholderName} (placeholder definition not found)`);
+    return [];
   });
+}
+
+async function listNeighborStyleFiles(
+  targetUri: vscode.Uri,
+  token?: vscode.CancellationToken
+): Promise<vscode.Uri[]> {
+  if (typeof vscode.workspace.fs?.readDirectory !== "function") return [];
+  const fileBit = vscode.FileType?.File ?? 1;
+  const dir0 = path.dirname(targetUri.fsPath);
+  const dir1 = path.dirname(dir0);
+  const dirs = dir1 !== dir0 ? [dir0, dir1] : [dir0];
+  const out: vscode.Uri[] = [];
+  const seen = new Set<string>();
+
+  for (const dir of dirs) {
+    throwIfCancellationRequested(token);
+    let entries: [string, vscode.FileType][];
+    try {
+      entries = await vscode.workspace.fs.readDirectory(vscode.Uri.file(dir));
+    } catch {
+      continue;
+    }
+    for (const [name, type] of entries) {
+      if (out.length >= MAX_NEIGHBOR_FILES) return out;
+      if ((type & fileBit) === 0) continue;
+      if (!/\.(scss|sass)$/i.test(name)) continue;
+      const full = path.join(dir, name);
+      const norm = normalizeFsPath(full);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(vscode.Uri.file(full));
+    }
+  }
+  return out;
+}
+
+function mightIncludeMixin(text: string, fsPath: string, mixinName: string): boolean {
+  if (!text.includes(mixinName)) return false;
+  if (text.includes("@include")) return true;
+  return /\.(sass|vue|svelte)$/i.test(fsPath) && text.includes("+");
+}
+
+function resolveFallbackWorkspaceUri(uri: vscode.Uri): vscode.Uri {
+  const ws = vscode.workspace.getWorkspaceFolder?.(uri);
+  if (ws) return uri;
+  return vscode.workspace.workspaceFolders?.[0]?.uri ?? uri;
+}
+
+async function collectMixinCallersInCandidates(
+  candidates: readonly vscode.Uri[],
+  targetUri: vscode.Uri,
+  targetMixinName: string,
+  suffixAcc: string,
+  depth: number,
+  visitedMixins: Set<string>,
+  rawCache: RawTextCache,
+  parsedCache: StylesheetCache,
+  token: vscode.CancellationToken | undefined,
+  prefixesOut: Set<string>
+): Promise<void> {
+  throwIfCancellationRequested(token);
+  if (depth > MAX_REVERSE_CALLER_DEPTH) return;
+
+  const targetNorm = normalizeFsPath(targetUri.fsPath);
+  const stateKey = `${targetNorm}::${targetMixinName}::${suffixAcc}`;
+  if (visitedMixins.has(stateKey)) return;
+  visitedMixins.add(stateKey);
+
+  const fallbackWsUri = resolveFallbackWorkspaceUri(targetUri);
+
+  for (let i = 0; i < candidates.length; i++) {
+    throwIfCancellationRequested(token);
+    const candUri = candidates[i];
+    const raw = await readRawStylesheetText(candUri, rawCache, token);
+    if (!raw || !mightIncludeMixin(raw, candUri.fsPath, targetMixinName)) continue;
+
+    const parsed = await readParsedStylesheet(candUri, rawCache, parsedCache, token);
+    if (!parsed) continue;
+
+    const inspectInclude = async (
+      inc: MixinIncludeSite,
+      enclosingMixinName: string | null
+    ): Promise<void> => {
+      if (!inc.mixinName.endsWith(targetMixinName)) return;
+      const candFallbackWs = resolveFallbackWorkspaceUri(candUri);
+      const resolved = await resolveMixinDeclaration(
+        candUri,
+        parsed,
+        inc.namespace,
+        inc.mixinName,
+        candFallbackWs ?? fallbackWsUri,
+        rawCache,
+        parsedCache,
+        token
+      );
+      const hitsTarget = resolved.some(
+        (r) => normalizeFsPath(r.uri.fsPath) === targetNorm && r.decl.name === targetMixinName
+      );
+      if (!hitsTarget) return;
+
+      for (const prefix of inc.absolutePrefixes) {
+        prefixesOut.add(`${prefix}${suffixAcc}`);
+      }
+
+      if (enclosingMixinName !== null && inc.mixinRelativePrefixes.length > 0) {
+        for (const relPrefix of inc.mixinRelativePrefixes) {
+          await collectMixinCallersInCandidates(
+            candidates,
+            candUri,
+            enclosingMixinName,
+            `${relPrefix}${suffixAcc}`,
+            depth + 1,
+            visitedMixins,
+            rawCache,
+            parsedCache,
+            token,
+            prefixesOut
+          );
+        }
+      }
+    };
+
+    for (const inc of parsed.includes) {
+      await inspectInclude(inc, null);
+    }
+    for (const [outerName, decls] of parsed.mixins.entries()) {
+      for (const decl of decls) {
+        for (const inc of decl.includes) {
+          await inspectInclude(inc, outerName);
+        }
+      }
+    }
+
+    await yieldToExtensionHostIfNeeded(i + 1, token);
+  }
+}
+
+async function resolveMixinCallerPrefixes(
+  targetUri: vscode.Uri,
+  mixinName: string,
+  options: WorkspaceScanOptions
+): Promise<string[]> {
+  const scanOptions: WorkspaceScanOptions = { ...options, forUri: targetUri };
+  const key = scanCacheKey("mixin-caller-prefixes", `${targetUri.toString()}::${mixinName}`, scanOptions);
+
+  return runDedupedCancellableScan(key, scanOptions, async (token) => {
+    const rawCache: RawTextCache = new Map();
+    const parsedCache: StylesheetCache = new Map();
+    const prefixes = new Set<string>();
+
+    const seen = new Set<string>();
+    const candidates: vscode.Uri[] = [];
+    const addCandidate = (uri: vscode.Uri) => {
+      const norm = normalizeFsPath(uri.fsPath);
+      if (seen.has(norm)) return;
+      seen.add(norm);
+      candidates.push(uri);
+    };
+
+    // Combine same file, open style documents, local neighborhood (for ../_assets),
+    // and workspace files so callers are discovered consistently regardless of open tabs.
+    addCandidate(targetUri);
+    for (const doc of vscode.workspace.textDocuments ?? []) {
+      if (doc.uri.scheme !== "file") continue;
+      if (/\.(scss|sass|svelte|vue)$/i.test(doc.uri.fsPath)) {
+        addCandidate(doc.uri);
+      }
+    }
+    for (const neighbor of await listNeighborStyleFiles(targetUri, token)) {
+      addCandidate(neighbor);
+    }
+    for (const file of await findWorkspaceFiles("**/*.{scss,sass,svelte,vue}", { ...scanOptions, token })) {
+      addCandidate(file);
+    }
+
+    await collectMixinCallersInCandidates(
+      candidates,
+      targetUri,
+      mixinName,
+      "",
+      0,
+      new Set(),
+      rawCache,
+      parsedCache,
+      token,
+      prefixes
+    );
+    return [...prefixes];
+  });
+}
+
+export async function inferPlaceholderNamesAtPosition(
+  document: vscode.TextDocument,
+  position: vscode.Position,
+  options: WorkspaceScanOptions = {}
+): Promise<string[]> {
+  throwIfCancellationRequested(options.token);
+  const docFsPath = getDocFsPath(document);
+  if (!docFsPath) return [];
+
+  const target = placeholderDeclarationAtCursor(
+    document.getText(),
+    styleLanguage(document.languageId, docFsPath),
+    position.line,
+    position.character
+  );
+  if (!target) return [];
+  if (target.kind === "absolute") return target.names;
+
+  if (!isHoverWorkspaceScanEnabled(document.uri)) return [];
+  throwIfCancellationRequested(options.token);
+
+  const prefixes = await resolveMixinCallerPrefixes(document.uri, target.mixinName, options);
+  if (prefixes.length === 0) return [];
+
+  const names: string[] = [];
+  for (const prefix of prefixes) {
+    for (const suffix of target.suffixes) {
+      const full = `${prefix}${suffix}`;
+      if (!names.includes(full)) names.push(full);
+    }
+  }
+  return names;
 }

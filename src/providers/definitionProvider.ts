@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { EXTEND_PLACEHOLDER_RE, SEARCH_TIMEOUT_MS } from "../constants";
+import { SEARCH_TIMEOUT_MS } from "../constants";
 import { getAliases, isDebugLoggingEnabled } from "../settings";
 import { importAtCursor } from "../sassImports";
 import { getDocFsPath } from "../docPath";
@@ -14,6 +14,7 @@ import {
 } from "../cursorTokens";
 import { getTemplateClassAtOffset } from "../cssModuleReferences";
 import { findPlaceholderDefinitions } from "../placeholders";
+import { extendPlaceholderAtCursor } from "../placeholderSyntax";
 import { findVariableDefinitionInModule, resolveSassModuleFromUse } from "../sassModule";
 import { debug as dbg } from "../output";
 import { cssModuleSource, findClassDefinitionInDocument, findClassDefinitionInWorkspace, findClassUsages, findNestedClassUsages } from "../classUsage";
@@ -253,25 +254,22 @@ export class ScssAliasDefinitionProvider implements vscode.DefinitionProvider {
     }
 
     // 1) @extend %placeholder jump
-    EXTEND_PLACEHOLDER_RE.lastIndex = 0;
-    let em: RegExpExecArray | null;
-    while ((em = EXTEND_PLACEHOLDER_RE.exec(line))) {
-      const placeholder = em[1];
-      const tok = `%${placeholder}`;
-      const startIdx = em.index + em[0].indexOf(tok);
-      const endIdx = startIdx + tok.length;
-
-      if (position.character >= startIdx && position.character <= endIdx) {
-        const locs = await findPlaceholderDefinitions(placeholder, document.uri, this.out, {
-          token,
-          timeoutMs: SEARCH_TIMEOUT_MS,
-        }).catch((error) => {
-          if (isCancellationError(error)) return [];
-          throw error;
-        });
-        if (locs.length === 0) return null;
-        return locs.length === 1 ? locs[0] : locs;
-      }
+    const extendPlaceholder = extendPlaceholderAtCursor(
+      document.getText(),
+      styleLanguage(document.languageId, docFsPath),
+      position.line,
+      position.character
+    );
+    if (extendPlaceholder) {
+      const locs = await findPlaceholderDefinitions(extendPlaceholder, document.uri, this.out, {
+        token,
+        timeoutMs: SEARCH_TIMEOUT_MS,
+      }).catch((error) => {
+        if (isCancellationError(error)) return [];
+        throw error;
+      });
+      if (locs.length === 0) return null;
+      return locs.length === 1 ? locs[0] : locs;
     }
 
     // 2) @use/@forward/@import path jump

@@ -9,7 +9,6 @@ import {
   getAmpSegmentUnderCursor,
   getCssClassUnderCursor,
   getNamespacedVarRefUnderCursor,
-  getPlaceholderNameUnderCursor,
   parseUseNamespaceMap,
 } from "../cursorTokens";
 import { inferCssClassNameAtLine } from "../cssInference";
@@ -17,7 +16,7 @@ import { styleClassAtCursor, styleLanguage } from "../styleSelectors";
 import { cssModuleSource, findClassUsages, findNestedClassUsages } from "../classUsage";
 import { findExtendReferences } from "../extendRefs";
 import { isCancellationError } from "../scan";
-import { inferNestedPlaceholderNameAtLine, inferPlaceholderNameFromOpenStack } from "../placeholders";
+import { inferPlaceholderNamesAtPosition } from "../placeholders";
 import { findVariableDefinitionInModule, resolveSassModuleFromUse } from "../sassModule";
 
 export class ScssAliasHoverProvider implements vscode.HoverProvider {
@@ -142,52 +141,54 @@ export class ScssAliasHoverProvider implements vscode.HoverProvider {
     }
 
     // %placeholder hover
-    const direct = getPlaceholderNameUnderCursor(document, position);
-    let inferredName: string | null = null;
-    const amp = getAmpSegmentUnderCursor(document, position);
-    if (amp) {
-      inferredName =
-        inferPlaceholderNameFromOpenStack(lines, position.line) ??
-        inferNestedPlaceholderNameAtLine(lines, position.line);
-    }
-
-    const name = inferredName ?? direct;
-    if (!name) return null;
     if (!isHoverWorkspaceScanEnabled(document.uri)) return null;
     if (token.isCancellationRequested) return null;
 
-    const lineText = document.lineAt(position.line).text;
-    if (lineText.includes("@extend")) return null;
-
-    const refs = await findExtendReferences(name, { forUri: document.uri, token, timeoutMs: SEARCH_TIMEOUT_MS }).catch((error) => {
+    const names = await inferPlaceholderNamesAtPosition(document, position, {
+      token,
+      timeoutMs: SEARCH_TIMEOUT_MS,
+    }).catch((error) => {
       if (isCancellationError(error)) return [];
       return [];
     });
+    if (names.length === 0) return null;
+    if (token.isCancellationRequested) return null;
+
     const md = new vscode.MarkdownString();
     md.isTrusted = true;
-    md.appendMarkdown(`**%${name}**\n\n`);
-    md.appendMarkdown(`@extend references in workspace: **${refs.length}**\n\n`);
+    for (let idx = 0; idx < names.length; idx++) {
+      const name = names[idx];
+      if (token.isCancellationRequested) return null;
+      const refs = await findExtendReferences(name, { forUri: document.uri, token, timeoutMs: SEARCH_TIMEOUT_MS }).catch((error) => {
+        if (isCancellationError(error)) return [];
+        return [];
+      });
+      if (idx > 0) md.appendMarkdown(`\n\n---\n\n`);
+      md.appendMarkdown(`**%${name}**\n\n`);
+      md.appendMarkdown(`@extend references in workspace: **${refs.length}**\n\n`);
 
-    const showAllArgs = [document.uri.toString(), name];
-    const showAllUri = vscode.Uri.parse(
-      `command:${SHOW_PLACEHOLDER_EXTENDS_CMD}?${encodeURIComponent(JSON.stringify(showAllArgs))}`
-    );
-    md.appendMarkdown(`[Show all references](${showAllUri.toString()})\n\n`);
+      const showAllArgs = [document.uri.toString(), name];
+      const showAllUri = vscode.Uri.parse(
+        `command:${SHOW_PLACEHOLDER_EXTENDS_CMD}?${encodeURIComponent(JSON.stringify(showAllArgs))}`
+      );
+      md.appendMarkdown(`[Show all references](${showAllUri.toString()})\n\n`);
 
-    const top = refs.slice(0, 8);
-    if (top.length > 0) {
-      md.appendMarkdown(`**Top matches**\n\n`);
-      for (const r of top) {
-        const openArgs = [r.uri.toString(), r.pos.line, r.pos.character];
-        const openUri = vscode.Uri.parse(
-          `command:${OPEN_LOCATION_CMD}?${encodeURIComponent(JSON.stringify(openArgs))}`
-        );
-        const container = r.containerText && r.containerText.length > 0 ? `\`${r.containerText}\` — ` : "";
-        md.appendMarkdown(
-          `- ${container}[${formatFileLocation(r.uri, r.pos.line)}](${openUri.toString()})\n`
-        );
+      const top = refs.slice(0, 8);
+      if (top.length > 0) {
+        md.appendMarkdown(`**Top matches**\n\n`);
+        for (const r of top) {
+          const openArgs = [r.uri.toString(), r.pos.line, r.pos.character];
+          const openUri = vscode.Uri.parse(
+            `command:${OPEN_LOCATION_CMD}?${encodeURIComponent(JSON.stringify(openArgs))}`
+          );
+          const sanitizedContainer = r.containerText ? r.containerText.replace(/[\r\n`]+/g, " ").trim() : "";
+          const container = sanitizedContainer.length > 0 ? `\`${sanitizedContainer}\` — ` : "";
+          md.appendMarkdown(
+            `- ${container}[${formatFileLocation(r.uri, r.pos.line)}](${openUri.toString()})\n`
+          );
+        }
+        if (refs.length > top.length) md.appendMarkdown(`\n… and ${refs.length - top.length} more\n`);
       }
-      if (refs.length > top.length) md.appendMarkdown(`\n… and ${refs.length - top.length} more\n`);
     }
 
     return new vscode.Hover(md);
